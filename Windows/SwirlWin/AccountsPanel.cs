@@ -518,13 +518,16 @@ namespace Swirl.Windows
             };
             chooseFont.Click += (s, e) =>
             {
+                // The starting font must stay alive while the dialog is open (it reads it
+                // when it appears), so it's disposed only after the dialog closes.
+                using (var current = new Font(fontName, fontSize))
                 using (var dialog = new FontDialog
                 {
                     ShowEffects = false, FontMustExist = true, AllowVerticalFonts = false,
                     MinSize = (int)AppSettings.MinChatFontSize, MaxSize = (int)AppSettings.MaxChatFontSize,
+                    Font = current,
                 })
                 {
-                    using (var current = new Font(fontName, fontSize)) dialog.Font = current;
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     fontName = dialog.Font.FontFamily.Name;
                     fontSize = dialog.Font.SizeInPoints;
