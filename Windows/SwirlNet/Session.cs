@@ -152,6 +152,9 @@ namespace Swirl.Core
         public void Connect(string address, string login, string password, Action<bool, string> completion)
         {
             Disconnect();
+            // Also when there was nothing to disconnect: threads can be opened
+            // and listings asked for while disconnected.
+            ResetState();
             var parsed = ParseAddress(address);
             Host = parsed.Item1;
             Port = parsed.Item2;
@@ -395,8 +398,30 @@ namespace Swirl.Core
                 Listings.Clear();
             }
             Invitations.Clear();
+            if (keepPublicChat)
+            {
+                // The messages stay to be read, but the ids they were kept under
+                // will belong to other users. Counting down from the top gives
+                // ids no server hands out, so nothing can be sent to them.
+                for (int i = 0; i < Conversations.Count; i++) Conversations[i].UserId = uint.MaxValue - (uint)i;
+            }
+            else
+            {
+                Conversations.Clear();
+                News = new List<NewsPost>();
+                UserAccounts = new List<string>();
+                GroupAccounts = new List<string>();
+                ServerInfo = null;
+                Banner = null;
+                Privileges = new Privileges();
+            }
             pendingUserLists.Clear();
+            pendingNews = null;
             pendingListings.Clear();
+            pendingSearch = new List<FileItem>();
+            pendingUserAccounts = new List<string>();
+            pendingGroupAccounts = new List<string>();
+            quietFolders.Clear();
             listCallbacks.Clear();
             statCallbacks.Clear();
             infoCallbacks.Clear();
@@ -408,6 +433,13 @@ namespace Swirl.Core
             if (!keepPublicChat) MyId = 0;
             RoomsChanged?.Invoke();
             TransfersChanged?.Invoke();
+            ConversationsChanged?.Invoke();
+            if (!keepPublicChat)
+            {
+                NewsChanged?.Invoke();
+                AccountsChanged?.Invoke();
+                SearchChanged?.Invoke();
+            }
         }
 
         private void Send(string name, string key, params string[] fields)
