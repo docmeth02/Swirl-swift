@@ -1090,7 +1090,8 @@ namespace Swirl.Core
                 if (!listCallbacks.TryGetValue(path, out list)) listCallbacks[path] = list = new List<Action<DirectoryListing>>();
                 list.Add(completion);
             }
-            pendingListings[path] = new List<FileItem>();
+            // What has arrived for an earlier LIST of this path stays: its 411
+            // is still to come, and answers everyone who is waiting.
             DirectoryListing listing;
             if (Listings.TryGetValue(path, out listing)) listing.Loading = true;
             else Listings[path] = new DirectoryListing();

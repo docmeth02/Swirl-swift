@@ -124,6 +124,7 @@ namespace Swirl.Tests
             try
             {
                 Run("Address parsing", AddressParsing);
+                Run("Item paths", ItemPaths);
                 Run("Login", Login);
                 Run("Chat", Chat);
                 Run("Private chat", PrivateChat);
@@ -168,6 +169,17 @@ namespace Swirl.Tests
             Check(WiredSession.ParseAddress("example.com:2010").Equals(Tuple.Create("example.com", 2010)), "host:port");
             Check(WiredSession.ParseAddress("wired://example.com:2010/").Equals(Tuple.Create("example.com", 2010)), "wired:// URL");
             Check(WiredSession.ParseAddress("[::1]:2001").Equals(Tuple.Create("::1", 2001)), "bracketed IPv6");
+        }
+
+        static void ItemPaths()
+        {
+            Check(WiredPath.IsItemPath("/a/b.txt"), "an ordinary path is an item path");
+            Check(!WiredPath.IsItemPath("/"), "the root is not an item path");
+            Check(!WiredPath.IsItemPath("/a/../b"), "a path with .. is refused");
+            Check(!WiredPath.IsItemPath("/a/."), "a path with . is refused");
+            Check(!WiredPath.IsItemPath("/a/.. "), "a name of dots and spaces is refused");
+            Check(!WiredPath.IsItemPath("/a/b\0c"), "a path with a NUL is refused");
+            Check(WiredPath.IsItemPath("/a/..b"), "a name that only starts with dots is fine");
         }
 
         static void Login()
