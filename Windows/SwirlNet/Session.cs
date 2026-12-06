@@ -466,7 +466,7 @@ namespace Swirl.Core
                     pendingNews.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
                     break;
                 case 321:
-                    News = NewestFirst(pendingNews ?? new List<NewsPost>());
+                    News = Chronological(pendingNews ?? new List<NewsPost>());
                     pendingNews = null;
                     NewsChanged?.Invoke();
                     break;
@@ -562,6 +562,22 @@ namespace Swirl.Core
             connection?.Send("BANNER");
             StatusChanged?.Invoke();
             completion?.Invoke(true, null);
+        }
+
+        /// <summary>
+        /// Puts the posts of a news reply in the order <see cref="News"/> keeps them:
+        /// oldest first. RFC 2 §7.3.13 says servers send them that way, but the original
+        /// server sends the newest first. A reply whose first date is earlier than its
+        /// last is taken as it is; any other is taken to be newest first and reversed.
+        /// </summary>
+        internal static List<NewsPost> Chronological(List<NewsPost> posts)
+        {
+            var oldestFirst = new List<NewsPost>(posts);
+            DateTime? first = posts.Count > 0 ? posts[0].Date : null;
+            DateTime? last = posts.Count > 0 ? posts[posts.Count - 1].Date : null;
+            // False when a date is missing, too.
+            if (!(first < last)) oldestFirst.Reverse();
+            return oldestFirst;
         }
 
         private string NickOf(uint id)

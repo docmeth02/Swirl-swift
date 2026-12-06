@@ -412,8 +412,8 @@ public final class WiredSession {
         case 310: pendingUserLists[m.id(0), default: []].append(User(message: m))
         case 311: userListDone(m)
         case 320: pendingNews = (pendingNews ?? []) + [NewsPost(nick: m[0], date: m.date(1), text: m[2])]
-        case 321: news = Self.newestFirst(pendingNews ?? []); pendingNews = nil
-        case 322: news.insert(NewsPost(nick: m[0], date: m.date(1), text: m[2]), at: 0)
+        case 321: news = Self.chronological(pendingNews ?? []); pendingNews = nil
+        case 322: news.append(NewsPost(nick: m[0], date: m.date(1), text: m[2]))
         case 330: privateChatCreated(m)
         case 331: invited(m)
         case 332: addLine(.event, "\(nick(m.id(1))) declined the invitation.", to: m.id(0))
@@ -466,6 +466,16 @@ public final class WiredSession {
         connection?.send("NEWS")
         connection?.send("BANNER")
         completion?(.success(()))
+    }
+
+    /// Puts the posts of a news reply in the order `news` keeps them: oldest
+    /// first. RFC 2 §7.3.13 says servers send them that way, but the original
+    /// server sends the newest first. A reply whose first date is earlier
+    /// than its last is taken as it is; any other is taken to be newest
+    /// first and reversed.
+    static func chronological(_ posts: [NewsPost]) -> [NewsPost] {
+        if let first = posts.first?.date, let last = posts.last?.date, first < last { return posts }
+        return posts.reversed()
     }
 
     private func nick(_ id: UInt32) -> String {

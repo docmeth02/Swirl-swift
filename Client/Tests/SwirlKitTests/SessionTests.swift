@@ -205,14 +205,13 @@ final class SessionTests: XCTestCase {
         let guest = try connected("Guest")
         let marker = "news \(UUID().uuidString)"
         on(guest) { guest.postNews(marker) }
-        XCTAssertTrue(eventually(admin) { admin.news.first?.text == marker && admin.news.first?.nick == "Guest" },
-                      "a new post goes on top")
-        on(admin) { admin.postNews(marker + " (newer)") }
-        XCTAssertTrue(eventually(admin) { admin.news.first?.text == marker + " (newer)" })
+        XCTAssertTrue(eventually(admin) { admin.news.last?.text == marker && admin.news.last?.nick == "Guest" })
+        // The reloaded list holds new values, so its last post has another id.
+        let announced = admin.queue.sync { admin.news.last?.id }
         on(admin) { admin.reloadNews() }
-        Thread.sleep(forTimeInterval: 0.5)
-        XCTAssertTrue(eventually(admin) { admin.news.count >= 2 && admin.news[0].text == marker + " (newer)" && admin.news[1].text == marker },
-                      "after reloading, newest is still on top")
+        XCTAssertTrue(eventually(admin) {
+            admin.news.last?.id != announced && admin.news.last?.text == marker && admin.news.last?.date != nil
+        })
     }
 
     func testFilesAndTransfers() throws {
