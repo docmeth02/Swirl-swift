@@ -77,6 +77,17 @@ final class FileStore {
         dir == "/" ? "/" + name : dir + "/" + name
     }
 
+    /// A key that is equal for two URLs that may name the same file in an
+    /// existing folder. Symlinks in the folder's path are resolved, and the
+    /// result is case-folded and normalized, because a volume can ignore case
+    /// and Unicode normalization (the macOS default does both). On a volume
+    /// that doesn't, two different files can share a key.
+    static func collisionKey(for url: URL) -> String {
+        let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+        return (folder + "/" + url.lastPathComponent)
+            .folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
+    }
+
     // MARK: Existence
 
     func exists(_ url: URL) -> (exists: Bool, isDirectory: Bool) {

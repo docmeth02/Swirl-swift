@@ -322,6 +322,27 @@ upload(guest, "/Uploads/mismatch.bin", other, stop_after=1_200_000)
 time.sleep(0.5)
 guest.send("PUT", "/Uploads/mismatch.bin", len(big), wired_checksum(big))
 check(guest.expect(522) is not None, "resume with different content gives 522 Checksum Mismatch")
+guest.send("PUT", "/Uploads/mismatch.bin", 1000, wired_checksum(other))
+check(guest.expect(522) is not None, "PUT smaller than the existing partial file gives 522")
+guest.send("LIST", "/Uploads")
+entries, _ = guest.collect(410, 411)
+check(any(e[0] == "/Uploads/mismatch.bin.WiredTransfer" and int(e[2]) == 1_200_000 for e in entries),
+      "a refused PUT leaves the partial file alone")
+
+print("Upload collisions")
+put = ("PUT /Uploads/twice.bin" + FS + "1000" + FS).encode() + EOT
+guest.sock.sendall(put + put)
+replies = [m for m in guest.drain(1.0) if m[0] in (400, 521)]
+check(sorted(m[0] for m in replies) == [400, 521], "two PUTs for one path in a row give one 400 and one 521")
+guest.send("PUT", "/Uploads/TWICE.bin", 1000, "")
+check(guest.expect(521) is not None, "PUT for a case variant of an upload in progress gives 521")
+guest.send("PUT", "/Uploads/twice.bin.WiredTransfer", 1000, "")
+check(guest.expect(521) is not None, "PUT onto the partial file of an upload in progress gives 521")
+for ready in (m[1] for m in replies if m[0] == 400):
+    s = transfer_socket(ready[2])
+    s.sendall(b"x" * 1000)
+    s.close()
+time.sleep(0.3)
 
 print("Drop box")
 upload(guest, "/Drop Box/secret.txt", b"for admins only")

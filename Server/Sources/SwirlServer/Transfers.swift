@@ -1,10 +1,13 @@
 import Foundation
 import NIOCore
 
-/// A queued or running file transfer (RFC 2 §4.2).
+/// A file transfer from the moment it is requested until it ends (RFC 2 §4.2).
 final class Transfer {
     enum Kind { case download, upload }
-    enum State { case queued, waiting, running }
+    /// `preparing`: an upload whose partial file is still being checked. It
+    /// already counts as the upload of its file and against the client's
+    /// limit, but can't be given a slot yet.
+    enum State { case preparing, queued, waiting, running }
 
     let kind: Kind
     let client: Client
@@ -13,11 +16,14 @@ final class Transfer {
     let url: URL
     /// Uploads only: where the file goes once complete.
     let finalURL: URL?
+    /// Uploads only: `FileStore.collisionKey` of the partial and the final
+    /// file. No other upload may name either while this one exists.
+    let claims: Set<String>
     let size: Int64
-    let offset: Int64
+    private(set) var offset: Int64
     let speedLimit: Int
 
-    var state = State.queued
+    var state: State
     var lastQueuePosition = -1
     var key = ""
     var timeout: Scheduled<Void>?
@@ -27,17 +33,28 @@ final class Transfer {
     var startDate = Date()
     var finished = false
 
-    init(kind: Kind, client: Client, path: String, url: URL, finalURL: URL?, size: Int64, offset: Int64, speedLimit: Int) {
+    init(kind: Kind, client: Client, path: String, url: URL, finalURL: URL?, size: Int64, offset: Int64, speedLimit: Int,
+         state: State = .queued, claims: Set<String> = []) {
         self.kind = kind
         self.client = client
         self.path = path
         self.url = url
         self.finalURL = finalURL
+        self.claims = claims
         self.size = size
         self.offset = offset
         self.speedLimit = speedLimit
+        self.state = state
         self.transferred = offset
     }
+
+    /// Sets where a transfer that hasn't started yet will begin.
+    func setStartOffset(_ offset: Int64) {
+        self.offset = offset
+        transferred = offset
+    }
+
+    var holdsSlot: Bool { state == .waiting || state == .running }
 
     var sessionBytes: Int64 { transferred - offset }
 
@@ -75,6 +92,17 @@ extension WiredServer {
         rescheduleTransfers()
     }
 
+    /// Puts a `preparing` upload at the end of the queue, to start at `offset`.
+    func enqueuePrepared(_ transfer: Transfer, at offset: Int64) {
+        transfer.setStartOffset(offset)
+        transfer.state = .queued
+        // Behind everything queued while it was being checked, so that no
+        // queue position that was already sent goes up.
+        transfers.removeAll { $0 === transfer }
+        transfers.append(transfer)
+        rescheduleTransfers()
+    }
+
     func transferCount(for client: Client, kind: Transfer.Kind) -> Int {
         transfers.filter { $0.client === client && $0.kind == kind }.count
     }
@@ -83,7 +111,7 @@ extension WiredServer {
     func rescheduleTransfers() {
         for kind in [Transfer.Kind.download, .upload] {
             let limit = kind == .download ? config.totalDownloads : config.totalUploads
-            var active = transfers.filter { $0.kind == kind && $0.state != .queued }.count
+            var active = transfers.filter { $0.kind == kind && $0.holdsSlot }.count
             var position = 0
             for t in transfers where t.kind == kind && t.state == .queued {
                 if limit <= 0 || active < limit {
