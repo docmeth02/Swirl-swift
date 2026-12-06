@@ -82,7 +82,6 @@ public final class WiredSession {
     private struct TransferRuntime {
         var partialURL: URL?
         var connection: DataConnection?
-        var handle: FileHandle?
         var startDate = Date()
         var progress: ProgressAccumulator?
     }
@@ -1021,7 +1020,7 @@ public final class WiredSession {
     public func cancel(_ id: UUID) {
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         transfers[i].state = .cancelled
-        // The file is the connection's to close, when it has stopped using it.
+        // The file is the connection's: it closes it when it has stopped using it.
         runtime.removeValue(forKey: id)?.connection?.cancel()
         changed()
     }
@@ -1073,12 +1072,10 @@ public final class WiredSession {
                 let handle = try FileHandle(forWritingTo: partial)
                 try handle.truncate(atOffset: UInt64(offset))
                 try handle.seek(toOffset: UInt64(offset))
-                rt.handle = handle
                 mode = .download(handle: handle, expected: max(0, item.size - offset))
             case .upload:
                 let handle = try FileHandle(forReadingFrom: item.localURL)
                 try handle.seek(toOffset: UInt64(offset))
-                rt.handle = handle
                 mode = .upload(handle: handle, remaining: max(0, item.size - offset))
             }
         } catch {
@@ -1125,8 +1122,6 @@ public final class WiredSession {
 
     private func transferFinished(_ id: UUID, error: Error?) {
         let rt = runtime.removeValue(forKey: id)
-        // For a connection that was never made. One that was has closed the file itself.
-        try? rt?.handle?.close()
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         if let error {
             transfers[i].state = .failed(Self.describe(error))
