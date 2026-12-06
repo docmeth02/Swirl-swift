@@ -848,8 +848,9 @@ namespace Swirl.Core
                 case "GET":
                 case "PUT":
                     {
-                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key &&
-                            (x.State == TransferState.Preparing || x.State == TransferState.Connecting));
+                        // Only a transfer that is still waiting for its answer: one
+                        // that has its 400 can't be the one refused.
+                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key && x.State == TransferState.Preparing);
                         if (t != null)
                         {
                             t.State = TransferState.Failed;
