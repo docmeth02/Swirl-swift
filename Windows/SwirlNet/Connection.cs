@@ -68,8 +68,23 @@ namespace Swirl.Core
         {
             return Task.Run(() =>
             {
-                client = Net.Connect(host, port, 15000);
-                ssl = Net.StartTls(client, host);
+                // Close() may come while the connection is still being made and
+                // find nothing to close yet, so it is looked for after each step.
+                var tcp = Net.Connect(host, port, 15000);
+                client = tcp;
+                if (Volatile.Read(ref closed) != 0)
+                {
+                    try { tcp.Close(); } catch { }
+                    return;
+                }
+                var stream = Net.StartTls(tcp, host);
+                ssl = stream;
+                if (Volatile.Read(ref closed) != 0)
+                {
+                    try { stream.Dispose(); } catch { }
+                    try { tcp.Close(); } catch { }
+                    return;
+                }
                 var reader = new Thread(ReadLoop) { IsBackground = true, Name = "Wired control" };
                 reader.Start();
             });
