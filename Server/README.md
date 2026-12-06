@@ -71,7 +71,10 @@ swirl passwd <user> <password> [--root <dir>] set a password ("" for none)
 
 Privileges for a user in a group come from the group (RFC 2 §5). Without the
 "elevate privileges" privilege, an account editor can't grant privileges they
-don't hold.
+don't hold: not in the account itself, not by putting it into a group that has
+them, not by setting a looser speed or transfer limit than their own, and not by
+deleting a group whose members' own accounts hold more. They also can't read
+such an account, because the reply contains its password checksum.
 
 ## Run it at login (launchd)
 
@@ -102,7 +105,7 @@ somewhere else (launchd needs full paths and doesn't expand `~`).
 
 ## Tests
 
-`Tests/integration_test.py` drives a running server over TLS through 82 checks
+`Tests/integration_test.py` drives a running server over TLS through checks
 covering every command. Run it against a fresh server root with
 `"totalDownloads": 1` in `swirl.json`:
 
