@@ -27,10 +27,6 @@ final class Client {
     var loginTime = Date()
     var lastActive = Date()
 
-    /// Set when the client was kicked/banned, so its disconnect doesn't also
-    /// produce a 303 on the public chat (the 306/307 already removed it).
-    var removalAnnounced = false
-
     init(id: UInt32, channel: Channel, ip: String) {
         self.id = id
         self.channel = channel

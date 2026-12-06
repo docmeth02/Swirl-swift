@@ -18,6 +18,8 @@ extension WiredServer {
     ]
 
     func handle(_ command: Command, from client: Client) {
+        // A client that was dropped may still have commands on the way.
+        guard clients[client.id] === client else { return }
         // RFC 2 §6.2.32: PING must not affect the idle time.
         if command.name != "PING" { touch(client) }
 
@@ -136,7 +138,7 @@ extension WiredServer {
         guard !c.saidHello else { return }
         if isBanned(c.ip) {
             c.sendError(.banned)
-            closeAfterFlush(c.channel)
+            drop(c)
             return
         }
         c.saidHello = true
@@ -182,7 +184,7 @@ extension WiredServer {
         guard !c.loggedIn else { return }
         if isBanned(c.ip) {
             c.sendError(.banned)
-            closeAfterFlush(c.channel)
+            drop(c)
             return
         }
         if c.login.isEmpty { c.login = "guest" }
@@ -207,10 +209,15 @@ extension WiredServer {
         Log.info("\(c.nick) (\(c.login)) logged in from \(c.ip) using \(c.clientVersion.isEmpty ? "an unknown client" : c.clientVersion)")
     }
 
-    func closeAfterFlush(_ channel: Channel) {
-        channel.writeAndFlush(channel.allocator.buffer(capacity: 0)).whenComplete { _ in
-            channel.close(promise: nil)
-        }
+    /// Ends a client's session at once and closes its connection. The TLS
+    /// shutdown goes out behind what was already written to the client; if the
+    /// peer isn't reading, the TLS handler gives up after its shutdown timeout
+    /// (5 seconds) and closes anyway.
+    private func drop(_ client: Client) {
+        clientDisconnected(client)
+        // Nothing that was just sent to it may still be waiting for a flush.
+        client.channel.flush()
+        client.channel.close(promise: nil)
     }
 
     // MARK: Chat & messaging
@@ -320,11 +327,11 @@ extension WiredServer {
         let message = cmd.fields.dropFirst().joined(separator: Wired.fs)
 
         broadcastToAll(ban ? .clientBanned : .clientKicked, [String(target.id), String(c.id), message])
-        target.removalAnnounced = true
+        // The 306/307 already told everyone, so the public chat gets no 303.
         publicChat.remove(target)
         if ban { bans[target.ip] = Date().addingTimeInterval(TimeInterval(config.banTime)) }
-        closeAfterFlush(target.channel)
         Log.info("\(c.nick) \(ban ? "banned" : "kicked") \(target.nick) (\(target.ip))\(message.isEmpty ? "" : ": \(message)")")
+        drop(target)
     }
 
     // MARK: News
