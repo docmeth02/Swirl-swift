@@ -44,11 +44,19 @@ final class ErrorAttributionTests: XCTestCase {
 
     /// Answers the transfer of `path` with a 400 and returns the state that
     /// gives, read before the transfer connection it starts could fail.
+    /// An upload sends its PUT only once the file's checksum is there, and
+    /// a 400 before that need not be taken, so this tries for a while.
     private func stateAfterReady(_ path: String) -> TransferItem.State? {
-        onQueue {
-            session.handle(WiredMessage(code: 400, fields: [path, "0", "key"]))
-            return session.transfers.first { $0.remotePath == path }?.state
-        }
+        let deadline = Date().addingTimeInterval(5)
+        var state: TransferItem.State?
+        repeat {
+            if state != nil { Thread.sleep(forTimeInterval: 0.02) }
+            state = onQueue {
+                session.handle(WiredMessage(code: 400, fields: [path, "0", "key"]))
+                return session.transfers.first { $0.remotePath == path }?.state
+            }
+        } while state == .preparing && Date() < deadline
+        return state
     }
 
     private func isFailed(_ state: TransferItem.State?) -> Bool {
