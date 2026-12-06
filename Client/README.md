@@ -25,8 +25,10 @@ Wired 1.x servers.
   you're on. Passwords go in your Keychain.
 - Multiple servers at once: each window is its own connection (⌘N); a bookmark
   picked while connected opens in a new window
-- Settings (⌘,) for nick, status, icon image and downloads folder; changes apply
-  to open connections immediately
+- Settings (⌘,) for nick, status, icon image, downloads folder and the chat
+  font; changes apply to open connections immediately
+- **Chat font**: pick the font and size for chat, private messages and news in
+  Settings, or use View > Bigger Text (⌘=), Smaller Text (⌘-) and Actual Size (⌘0)
 
 ## Build and run
 
@@ -82,10 +84,30 @@ folder downloads, search and resumed downloads:
 SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> swift test
 ```
 
-Without those variables the tests are skipped.
+Without those variables only the tests that need no server run (`WireTests`);
+the rest are skipped.
+
+The reconnect tests also need a deliberately unreliable proxy in front of the
+server, which they tell to cut or freeze connections:
+
+```sh
+python3 Tests/flaky_proxy.py 3000 127.0.0.1 2000 /tmp/proxyctl &
+SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> \
+SWIRL_TEST_PROXY_ADDRESS=127.0.0.1:3000 SWIRL_TEST_PROXY_CONTROL=/tmp/proxyctl swift test
+```
 
 ## Notes
 
+- **Staying connected**: routers and firewalls quietly forget idle connections,
+  so Swirl sends a `PING` a minute after each `PONG` (PING doesn't reset your
+  idle time). If a PING gets no answer within a minute, the connection is
+  treated as dead.
+- **Reconnecting**: if the connection drops (Wi-Fi blip, sleep, router), the
+  window stays on the server with a "reconnecting" banner and retries after 2,
+  5, 10, 30 and 60 seconds, then every 2 minutes. **Reconnect Now** and
+  **Disconnect** are in the banner. Chat history and private messages are kept;
+  private chats end (the server closes them) and running transfers stop (start
+  them again to resume). A kick, ban or refused login is never retried.
 - Wired servers use self-signed certificates, so Swirl doesn't verify them.
   The connection is encrypted but the server's identity isn't checked.
 - Bookmark passwords are stored in the login keychain as "Swirl Wired

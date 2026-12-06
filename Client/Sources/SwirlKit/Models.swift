@@ -124,7 +124,9 @@ public struct FileItem: Identifiable, Equatable, Hashable {
 
     public var name: String { WiredPath.name(path) }
 
-    init(message m: WiredMessage) {
+    /// Nil when the path isn't one a file or folder can have (see `WiredPath.isItemPath`).
+    init?(message m: WiredMessage) {
+        guard WiredPath.isItemPath(m[0]) else { return nil }
         path = m[0]
         kind = FileKind(rawValue: m.int(1)) ?? .file
         size = m.int64(2)
@@ -329,5 +331,7 @@ public enum ConnectionStatus: Equatable {
     case disconnected
     case connecting
     case connected
+    /// The connection dropped; the next attempt is at the given time (or now, if it's past).
+    case reconnecting(at: Date)
     case failed(String)
 }

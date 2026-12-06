@@ -101,6 +101,7 @@ struct ChatView: View {
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
+                .chatFont()
             }
             .onChange(of: room?.lines.last?.id) { last in
                 if let last {
@@ -116,7 +117,10 @@ struct ChatView: View {
 
     private var inputBar: some View {
         TextField("Message", text: $input, axis: .vertical)
+            .chatFont()
             .textFieldStyle(.plain)
+            // Nothing can be sent while reconnecting; typed text stays put.
+            .disabled(session.status != .connected)
             .lineLimit(1...5)
             .focused($inputFocused)
             .onSubmit(send)
@@ -154,7 +158,8 @@ struct ChatLineView: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(Format.time.string(from: line.date))
-                .font(.caption.monospacedDigit())
+                .chatFont(scale: 0.82)
+                .monospacedDigit()
                 .foregroundColor(.secondary)
             content
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -342,6 +347,7 @@ struct MessagesView: View {
                 Divider()
                 if online {
                     TextField("Message to \(conversation.nick)", text: $input, axis: .vertical)
+                        .chatFont()
                         .textFieldStyle(.plain)
                         .lineLimit(1...5)
                         .padding(10)
@@ -372,6 +378,7 @@ struct MessageBubble: View {
             if !message.incoming { Spacer(minLength: 60) }
             VStack(alignment: message.incoming ? .leading : .trailing, spacing: 2) {
                 Text(Format.linkified(message.text))
+                    .chatFont()
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -379,7 +386,7 @@ struct MessageBubble: View {
                     .foregroundColor(message.incoming ? .primary : .white)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 Text(Format.time.string(from: message.date))
-                    .font(.caption2)
+                    .chatFont(scale: 0.75)
                     .foregroundColor(.secondary)
             }
             if message.incoming { Spacer(minLength: 60) }

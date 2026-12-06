@@ -18,6 +18,8 @@ extension WiredServer {
     ]
 
     func handle(_ command: Command, from client: Client) {
+        // A client that was dropped may still have commands on the way.
+        guard clients[client.id] === client else { return }
         // RFC 2 §6.2.32: PING must not affect the idle time.
         if command.name != "PING" { touch(client) }
 
@@ -25,6 +27,9 @@ extension WiredServer {
             client.sendError(.commandNotRecognized)
             return
         }
+        // RFC 2 §3.1: HELLO starts the conversation. Like the original server,
+        // every other command sent before it is ignored, except PING.
+        guard client.saidHello || command.name == "HELLO" || command.name == "PING" else { return }
         guard client.loggedIn || Self.preLoginCommands.contains(command.name) else {
             client.sendError(.permissionDenied)
             return
@@ -46,8 +51,10 @@ extension WiredServer {
         case "NICK": try nick(cmd, c)
         case "ICON": icon(cmd, c)
         case "STATUS": status(cmd, c)
-        case "CLIENT": c.clientVersion = cmd[0]
-        case "USER": c.login = cmd[0]
+        // The login name and client version are fixed once logged in; other
+        // clients are shown them as facts about the session.
+        case "CLIENT": if !c.loggedIn { c.clientVersion = cmd[0] }
+        case "USER": if !c.loggedIn { c.login = cmd[0] }
         case "PASS": pass(cmd, c)
         case "PING": c.send(.pingReply, ["Pong"])
         case "BANNER": c.send(.serverBanner, [bannerBase64])
@@ -128,9 +135,10 @@ extension WiredServer {
     // MARK: Login & session
 
     private func hello(_ c: Client) {
+        guard !c.saidHello else { return }
         if isBanned(c.ip) {
             c.sendError(.banned)
-            closeAfterFlush(c.channel)
+            drop(c)
             return
         }
         c.saidHello = true
@@ -176,7 +184,7 @@ extension WiredServer {
         guard !c.loggedIn else { return }
         if isBanned(c.ip) {
             c.sendError(.banned)
-            closeAfterFlush(c.channel)
+            drop(c)
             return
         }
         if c.login.isEmpty { c.login = "guest" }
@@ -201,10 +209,15 @@ extension WiredServer {
         Log.info("\(c.nick) (\(c.login)) logged in from \(c.ip) using \(c.clientVersion.isEmpty ? "an unknown client" : c.clientVersion)")
     }
 
-    func closeAfterFlush(_ channel: Channel) {
-        channel.writeAndFlush(channel.allocator.buffer(capacity: 0)).whenComplete { _ in
-            channel.close(promise: nil)
-        }
+    /// Ends a client's session at once and closes its connection. The TLS
+    /// shutdown goes out behind what was already written to the client; if the
+    /// peer isn't reading, the TLS handler gives up after its shutdown timeout
+    /// (5 seconds) and closes anyway.
+    private func drop(_ client: Client) {
+        clientDisconnected(client)
+        // Nothing that was just sent to it may still be waiting for a flush.
+        client.channel.flush()
+        client.channel.close(promise: nil)
     }
 
     // MARK: Chat & messaging
@@ -314,11 +327,11 @@ extension WiredServer {
         let message = cmd.fields.dropFirst().joined(separator: Wired.fs)
 
         broadcastToAll(ban ? .clientBanned : .clientKicked, [String(target.id), String(c.id), message])
-        target.removalAnnounced = true
+        // The 306/307 already told everyone, so the public chat gets no 303.
         publicChat.remove(target)
         if ban { bans[target.ip] = Date().addingTimeInterval(TimeInterval(config.banTime)) }
-        closeAfterFlush(target.channel)
         Log.info("\(c.nick) \(ban ? "banned" : "kicked") \(target.nick) (\(target.ip))\(message.isEmpty ? "" : ": \(message)")")
+        drop(target)
     }
 
     // MARK: News
@@ -493,28 +506,37 @@ extension WiredServer {
         guard !files.exists(url).exists else { throw WiredError(.fileExists) }
         let limit = c.privileges[.uploadLimit]
         if limit > 0 && transferCount(for: c, kind: .upload) >= limit { throw WiredError(.queueLimitExceeded) }
-        guard !transfers.contains(where: { $0.kind == .upload && $0.finalURL == url }) else { throw WiredError(.fileExists) }
-
         let partial = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + Wired.partialSuffix)
+        let claims = Set([url, partial].map(FileStore.collisionKey))
+        guard !transfers.contains(where: { !$0.claims.isDisjoint(with: claims) }) else { throw WiredError(.fileExists) }
+
         let clientChecksum = cmd[2].lowercased()
-        let speed = c.privileges[.uploadSpeed]
+        // Registered before the partial file is checked off the loop, so that a
+        // second PUT for this file, and the client's upload limit, see it.
+        let transfer = Transfer(kind: .upload, client: c, path: path, url: partial, finalURL: url, size: size,
+                                offset: 0, speedLimit: c.privileges[.uploadSpeed], state: .preparing, claims: claims)
+        transfers.append(transfer)
 
         offload({ () -> Int64? in
-            // Resume only when the partial file covers the whole checksummed
-            // first megabyte; anything smaller is simply restarted.
+            // A partial file shorter than the checksummed first megabyte is
+            // simply restarted.
             let partialSize = FileStore.size(of: partial)
             guard FileManager.default.fileExists(atPath: partial.path),
-                  partialSize >= Int64(Wired.checksumLength), partialSize <= size else { return 0 }
-            return FileStore.wiredChecksum(of: partial) == clientChecksum ? partialSize : nil
+                  partialSize >= Int64(Wired.checksumLength) else { return 0 }
+            // Any other is resumed, or left alone if it can't be the start of this file.
+            guard partialSize <= size, FileStore.wiredChecksum(of: partial) == clientChecksum else { return nil }
+            return partialSize
         }) { [weak self] result in
-            guard let self, self.clients[c.id] === c else { return }
+            // Removed already if its client disconnected in the meantime.
+            guard let self, !transfer.finished else { return }
             switch result {
             case .success(let offset?):
-                self.enqueue(Transfer(kind: .upload, client: c, path: path, url: partial, finalURL: url,
-                                      size: size, offset: offset, speedLimit: speed))
+                self.enqueuePrepared(transfer, at: offset)
             case .success(nil):
+                self.removeTransfer(transfer)
                 c.sendError(.checksumMismatch)
             case .failure:
+                self.removeTransfer(transfer)
                 c.sendError(.commandFailed)
             }
         }
@@ -522,23 +544,32 @@ extension WiredServer {
 
     // MARK: Accounts
 
-    /// Without "elevate-privileges", an admin can't hand out privileges they don't have.
-    private func checkElevation(_ c: Client, _ privileges: Privileges) throws {
-        if !c.privileges.has(.elevatePrivileges) && !c.privileges.covers(privileges) {
+    /// Without "elevate-privileges", an account editor can't hand out more than
+    /// they hold. `granted` is every privilege set the command puts into effect
+    /// or stores: for a user that includes the group's, which are the ones that
+    /// apply to a member (RFC 2 §5).
+    private func checkElevation(_ c: Client, _ granted: [Privileges]) throws {
+        guard c.privileges.has(.elevatePrivileges) || granted.allSatisfy(c.privileges.covers) else {
             throw WiredError(.permissionDenied)
         }
+    }
+
+    /// The group a user account command names: nil for none, 513 if it doesn't exist.
+    private func namedGroup(_ name: String) throws -> GroupAccount? {
+        guard !name.isEmpty else { return nil }
+        guard let group = accounts.group(name) else { throw WiredError(.accountNotFound) }
+        return group
     }
 
     private func createUser(_ cmd: Command, _ c: Client) throws {
         try require(c, .createAccounts)
         let name = cmd[0]
         guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
-        let group = cmd[2]
-        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let group = try namedGroup(cmd[2])
         let privileges = Privileges(fields: cmd.fields.dropFirst(3))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges] + (group.map { [$0.privileges] } ?? []))
         try accounts.createUser(UserAccount(name: name, password: AccountStore.normalizePassword(cmd[1]),
-                                            group: group, privileges: privileges))
+                                            group: group?.name ?? "", privileges: privileges))
         Log.info("\(c.nick) created user account \"\(name)\"")
     }
 
@@ -547,7 +578,7 @@ extension WiredServer {
         let name = cmd[0]
         guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
         let privileges = Privileges(fields: cmd.fields.dropFirst(1))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges])
         try accounts.createGroup(GroupAccount(name: name, privileges: privileges))
         Log.info("\(c.nick) created group account \"\(name)\"")
     }
@@ -556,12 +587,11 @@ extension WiredServer {
         try require(c, .editAccounts)
         let name = cmd[0]
         guard let existing = accounts.user(name) else { throw WiredError(.accountNotFound) }
-        let group = cmd[2]
-        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let group = try namedGroup(cmd[2])
         let privileges = Privileges(fields: cmd.fields.dropFirst(3))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges] + (group.map { [$0.privileges] } ?? []))
         let password = cmd[1] == existing.password ? existing.password : AccountStore.normalizePassword(cmd[1])
-        try accounts.editUser(UserAccount(name: name, password: password, group: group, privileges: privileges))
+        try accounts.editUser(UserAccount(name: name, password: password, group: group?.name ?? "", privileges: privileges))
         refreshPrivileges { $0.name == name }
     }
 
@@ -570,7 +600,7 @@ extension WiredServer {
         let name = cmd[0]
         guard accounts.group(name) != nil else { throw WiredError(.accountNotFound) }
         let privileges = Privileges(fields: cmd.fields.dropFirst(1))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges])
         try accounts.editGroup(GroupAccount(name: name, privileges: privileges))
         refreshPrivileges { $0.group == name }
     }
@@ -584,15 +614,21 @@ extension WiredServer {
     private func deleteGroup(_ cmd: Command, _ c: Client) throws {
         try require(c, .deleteAccounts)
         let name = cmd[0]
-        let members = Set(accounts.users.filter { $0.group == name }.map(\.name))
+        // Members fall back to the privileges stored in their own accounts.
+        let members = accounts.users.filter { $0.group == name }
+        try checkElevation(c, members.map(\.privileges))
         try accounts.deleteGroup(name)
-        refreshPrivileges { members.contains($0.name) }
+        let memberNames = Set(members.map(\.name))
+        refreshPrivileges { memberNames.contains($0.name) }
         Log.info("\(c.nick) deleted group account \"\(name)\"")
     }
 
     private func readUser(_ cmd: Command, _ c: Client) throws {
         try require(c, .editAccounts)
         guard let u = accounts.user(cmd[0]) else { throw WiredError(.accountNotFound) }
+        // The 600 carries the password checksum, which is all a client needs to
+        // log in as that account, so it falls under the same rule as granting.
+        try checkElevation(c, [u.privileges, accounts.effectivePrivileges(for: u)])
         c.send(.userSpecification, [u.name, u.password, u.group] + u.privileges.fields)
     }
 

@@ -15,6 +15,7 @@ namespace Swirl.Windows
         private readonly MainForm owner;
         private readonly RichTextBox view;
         private readonly ToolStripButton post, clear;
+        private string fontKey;
 
         private WiredSession Session => owner.Session;
 
@@ -30,7 +31,7 @@ namespace Swirl.Windows
             view = new RichTextBox
             {
                 Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window,
-                Font = new Font("Segoe UI", 10f), DetectUrls = true,
+                Font = AppSettings.ChatFont, DetectUrls = true,
             };
             Controls.Add(view);
             Controls.Add(bar);
@@ -51,9 +52,19 @@ namespace Swirl.Windows
 
             Session.NewsChanged += Render;
             Session.StatusChanged += UpdateButtons;
-            Disposed += (s, e) => { Session.NewsChanged -= Render; Session.StatusChanged -= UpdateButtons; };
+            AppSettings.Changed += ApplyFont;
+            Disposed += (s, e) => { Session.NewsChanged -= Render; Session.StatusChanged -= UpdateButtons; AppSettings.Changed -= ApplyFont; };
+            fontKey = AppSettings.ChatFontKey;
             Render();
             UpdateButtons();
+        }
+
+        private void ApplyFont()
+        {
+            if (fontKey == AppSettings.ChatFontKey) return;
+            fontKey = AppSettings.ChatFontKey;
+            view.Font = AppSettings.ChatFont;
+            Render();
         }
 
         private void UpdateButtons()
@@ -72,8 +83,8 @@ namespace Swirl.Windows
                 return;
             }
             var bold = new Font(view.Font, FontStyle.Bold);
-            var small = new Font(view.Font.FontFamily, 8.5f);
-            foreach (var p in Enumerable.Reverse(Session.News))
+            var small = new Font(view.Font.FontFamily, Math.Max(7f, view.Font.Size * 0.85f));
+            foreach (var p in Session.News) // newest first
             {
                 if (view.TextLength > 0) view.AppendText("\n\n");
                 view.SelectionStart = view.TextLength;

@@ -350,7 +350,8 @@ namespace Swirl.Core
         public double Progress => Size > 0 ? Math.Min(1.0, (double)Transferred / Size) : (State == TransferState.Finished ? 1 : 0);
     }
 
-    public enum ConnectionStatus { Disconnected, Connecting, Connected, Failed }
+    /// <summary>Reconnecting: the connection dropped and Swirl is getting it back by itself.</summary>
+    public enum ConnectionStatus { Disconnected, Connecting, Connected, Reconnecting, Failed }
 
     public enum NotificationKind { PrivateMessage, Broadcast, Invitation, Error, Kicked, Disconnected }
 

@@ -27,7 +27,11 @@ public struct ServerConfig: Codable {
     /// Server-wide simultaneous transfers; the rest wait in the queue.
     public var totalDownloads = 10
     public var totalUploads = 10
-    /// Seconds a client has to connect to the transfer port after a 400.
+    /// Seconds a new connection has to log in before it is closed; 0 waits forever.
+    public var loginTimeout = 30
+    /// Seconds a transfer may wait for its client: to connect to the transfer
+    /// port after a 400, to send TRANSFER, and then to send or take more data.
+    /// 0 waits forever.
     public var transferTimeout = 30
     public var showDotFiles = false
     /// Advertise the server on the local network with Bonjour (macOS only).
@@ -53,6 +57,7 @@ public struct ServerConfig: Codable {
         newsLimit = try c.decodeIfPresent(Int.self, forKey: .newsLimit) ?? d.newsLimit
         totalDownloads = try c.decodeIfPresent(Int.self, forKey: .totalDownloads) ?? d.totalDownloads
         totalUploads = try c.decodeIfPresent(Int.self, forKey: .totalUploads) ?? d.totalUploads
+        loginTimeout = try c.decodeIfPresent(Int.self, forKey: .loginTimeout) ?? d.loginTimeout
         transferTimeout = try c.decodeIfPresent(Int.self, forKey: .transferTimeout) ?? d.transferTimeout
         showDotFiles = try c.decodeIfPresent(Bool.self, forKey: .showDotFiles) ?? d.showDotFiles
         bonjour = try c.decodeIfPresent(Bool.self, forKey: .bonjour) ?? d.bonjour

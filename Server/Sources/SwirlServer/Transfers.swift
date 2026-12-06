@@ -1,10 +1,13 @@
 import Foundation
 import NIOCore
 
-/// A queued or running file transfer (RFC 2 §4.2).
+/// A file transfer from the moment it is requested until it ends (RFC 2 §4.2).
 final class Transfer {
     enum Kind { case download, upload }
-    enum State { case queued, waiting, running }
+    /// `preparing`: an upload whose partial file is still being checked. It
+    /// already counts as the upload of its file and against the client's
+    /// limit, but can't be given a slot yet.
+    enum State { case preparing, queued, waiting, running }
 
     let kind: Kind
     let client: Client
@@ -13,11 +16,14 @@ final class Transfer {
     let url: URL
     /// Uploads only: where the file goes once complete.
     let finalURL: URL?
+    /// Uploads only: `FileStore.collisionKey` of the partial and the final
+    /// file. No other upload may name either while this one exists.
+    let claims: Set<String>
     let size: Int64
-    let offset: Int64
+    private(set) var offset: Int64
     let speedLimit: Int
 
-    var state = State.queued
+    var state: State
     var lastQueuePosition = -1
     var key = ""
     var timeout: Scheduled<Void>?
@@ -26,18 +32,33 @@ final class Transfer {
     var transferred: Int64
     var startDate = Date()
     var finished = false
+    /// While running: since when the server has been waiting for the client to
+    /// send or take data. Nil while it is the server's turn: reading or
+    /// writing the file, or pausing to keep to a speed limit.
+    var waitingSince: NIODeadline?
 
-    init(kind: Kind, client: Client, path: String, url: URL, finalURL: URL?, size: Int64, offset: Int64, speedLimit: Int) {
+    init(kind: Kind, client: Client, path: String, url: URL, finalURL: URL?, size: Int64, offset: Int64, speedLimit: Int,
+         state: State = .queued, claims: Set<String> = []) {
         self.kind = kind
         self.client = client
         self.path = path
         self.url = url
         self.finalURL = finalURL
+        self.claims = claims
         self.size = size
         self.offset = offset
         self.speedLimit = speedLimit
+        self.state = state
         self.transferred = offset
     }
+
+    /// Sets where a transfer that hasn't started yet will begin.
+    func setStartOffset(_ offset: Int64) {
+        self.offset = offset
+        transferred = offset
+    }
+
+    var holdsSlot: Bool { state == .waiting || state == .running }
 
     var sessionBytes: Int64 { transferred - offset }
 
@@ -75,6 +96,17 @@ extension WiredServer {
         rescheduleTransfers()
     }
 
+    /// Puts a `preparing` upload at the end of the queue, to start at `offset`.
+    func enqueuePrepared(_ transfer: Transfer, at offset: Int64) {
+        transfer.setStartOffset(offset)
+        transfer.state = .queued
+        // Behind everything queued while it was being checked, so that no
+        // queue position that was already sent goes up.
+        transfers.removeAll { $0 === transfer }
+        transfers.append(transfer)
+        rescheduleTransfers()
+    }
+
     func transferCount(for client: Client, kind: Transfer.Kind) -> Int {
         transfers.filter { $0.client === client && $0.kind == kind }.count
     }
@@ -83,7 +115,7 @@ extension WiredServer {
     func rescheduleTransfers() {
         for kind in [Transfer.Kind.download, .upload] {
             let limit = kind == .download ? config.totalDownloads : config.totalUploads
-            var active = transfers.filter { $0.kind == kind && $0.state != .queued }.count
+            var active = transfers.filter { $0.kind == kind && $0.holdsSlot }.count
             var position = 0
             for t in transfers where t.kind == kind && t.state == .queued {
                 if limit <= 0 || active < limit {
@@ -104,7 +136,8 @@ extension WiredServer {
         t.state = .waiting
         t.key = Transfer.makeKey()
         t.client.send(.transferReady, [t.path, String(t.offset), t.key])
-        t.timeout = loop.scheduleTask(in: .seconds(Int64(config.transferTimeout))) { [weak self, weak t] in
+        guard let timeout = transferTimeout else { return }
+        t.timeout = loop.scheduleTask(in: timeout) { [weak self, weak t] in
             guard let self, let t, t.state == .waiting else { return }
             Log.info("Transfer of \(t.path) for \(t.client.nick) timed out waiting for a connection")
             self.removeTransfer(t)
@@ -151,6 +184,7 @@ extension WiredServer {
                 try handle.truncate(atOffset: UInt64(t.offset))
                 try handle.seek(toOffset: UInt64(t.offset))
                 t.handle = handle
+                t.waitingSince = .now()
                 Log.info("\(t.client.nick) started uploading \(t.path) at \(t.offset)/\(t.size)")
                 if t.transferred >= t.size { finishUpload(t) }
             }
@@ -168,10 +202,29 @@ extension WiredServer {
         removeTransfer(t)
     }
 
+    /// `transferTimeout` from the settings, nil if it is 0 (no limit).
+    var transferTimeout: TimeAmount? {
+        config.transferTimeout > 0 ? .seconds(Int64(config.transferTimeout)) : nil
+    }
+
+    /// Ends running transfers that have waited for their client longer than
+    /// `transferTimeout`, so that they don't keep their slots. A download
+    /// waits until the client has taken a whole chunk.
+    func removeStalledTransfers() {
+        guard let timeout = transferTimeout else { return }
+        let cutoff = NIODeadline.now() - timeout
+        for t in transfers where t.state == .running {
+            guard let since = t.waitingSince, since < cutoff else { continue }
+            Log.info("Transfer of \(t.path) for \(t.client.nick) stalled at \(t.transferred)/\(t.size)")
+            removeTransfer(t)
+        }
+    }
+
     // MARK: Downloads
 
     private func sendNextChunk(_ t: Transfer) {
         guard !t.finished, let channel = t.channel, channel.isActive, let handle = t.handle else { return }
+        t.waitingSince = nil
         threadPool.runIfActive(eventLoop: loop) { () throws -> Data in
             try handle.read(upToCount: WiredServer.chunkSize) ?? Data()
         }.whenComplete { [weak self] result in
@@ -188,8 +241,10 @@ extension WiredServer {
                 var buffer = channel.allocator.buffer(capacity: data.count)
                 buffer.writeBytes(data)
                 t.transferred += Int64(data.count)
+                t.waitingSince = .now()
                 channel.writeAndFlush(buffer).whenComplete { result in
                     guard case .success = result else { self.removeTransfer(t); return }
+                    t.waitingSince = nil
                     let delay = t.throttleDelay
                     if delay > .zero {
                         self.loop.scheduleTask(in: delay) { self.sendNextChunk(t) }
@@ -210,6 +265,7 @@ extension WiredServer {
         guard remaining > 0 else { completion(true); return }
         let count = min(Int64(buffer.readableBytes), remaining)
         let data = Data(buffer.readableBytesView.prefix(Int(count)))
+        t.waitingSince = nil
         threadPool.runIfActive(eventLoop: loop) {
             try handle.write(contentsOf: data)
         }.whenComplete { [weak self] result in
@@ -226,11 +282,15 @@ extension WiredServer {
                 completion(false)
                 return
             }
+            let ready = {
+                t.waitingSince = .now()
+                completion(true)
+            }
             let delay = t.throttleDelay
             if delay > .zero {
-                self.loop.scheduleTask(in: delay) { completion(true) }
+                self.loop.scheduleTask(in: delay, ready)
             } else {
-                completion(true)
+                ready()
             }
         }
     }
@@ -273,11 +333,23 @@ final class TransferHandler: ChannelDuplexHandler {
     private var writing = false
     private var readRequested = false
     private var disconnected = false
+    private var commandTimeout: Scheduled<Void>?
 
     init(server: WiredServer) { self.server = server }
 
     func handlerAdded(context: ChannelHandlerContext) { self.context = context }
     func handlerRemoved(context: ChannelHandlerContext) { self.context = nil }
+
+    func channelActive(context: ChannelHandlerContext) {
+        if let timeout = server.transferTimeout {
+            let channel = context.channel
+            commandTimeout = context.eventLoop.scheduleTask(in: timeout) {
+                Log.info("Closing the transfer connection from \(WiredServer.ipString(channel.remoteAddress)): no TRANSFER command in time")
+                channel.close(promise: nil)
+            }
+        }
+        context.fireChannelActive()
+    }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         var buffer = unwrapInboundIn(data)
@@ -301,6 +373,7 @@ final class TransferHandler: ChannelDuplexHandler {
             context.close(promise: nil)
             return
         }
+        commandTimeout?.cancel()
         transfer = t
         if t.kind == .upload && rest.readableBytes > 0 { pending.append(rest) }
     }
@@ -347,6 +420,7 @@ final class TransferHandler: ChannelDuplexHandler {
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        commandTimeout?.cancel()
         disconnected = true
         // Bytes that arrived just before the disconnect are still written to the
         // partial file, so a later resume starts from the right place.

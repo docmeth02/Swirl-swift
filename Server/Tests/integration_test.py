@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end test of a running Swirl server, speaking Wired 1.1 over TLS.
 
-Usage: integration_test.py <host> <port> <admin-password>
+Usage: integration_test.py <host> <port> <admin-password> [<login-timeout> <transfer-timeout>]
 
 The server should be freshly created (default accounts and folders) with
-totalDownloads set to 1 so queueing can be exercised.
+totalDownloads set to 1 so queueing can be exercised. To have the timeouts
+checked as well, set loginTimeout and transferTimeout to a few seconds in
+swirl.json and pass the same two numbers here.
 """
 import hashlib
 import os
@@ -15,6 +17,9 @@ import time
 
 EOT, FS, GS, RS = b"\x04", "\x1c", "\x1d", "\x1e"
 HOST, PORT, ADMIN_PASSWORD = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+if len(sys.argv) not in (4, 6):
+    sys.exit(__doc__)
+LOGIN_TIMEOUT, TRANSFER_TIMEOUT = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) == 6 else (None, None)
 
 failures = 0
 
@@ -126,6 +131,20 @@ def transfer_socket(key):
     return s
 
 
+def seconds_until_closed(sock, limit):
+    """How long the server takes to close `sock`, or None if it is still open after `limit` seconds."""
+    start = time.time()
+    sock.settimeout(limit)
+    try:
+        while sock.recv(65536):
+            pass
+    except socket.timeout:
+        return None
+    except (ssl.SSLError, OSError):
+        pass
+    return time.time() - start
+
+
 def download(conn, path, offset=0):
     conn.send("GET", path, offset)
     ready = conn.expect(400)
@@ -194,6 +213,19 @@ anon = Conn(expect_login=False, send_login=False)
 anon.send("WHO", 1)
 check(anon.expect(516) is not None, "commands before login give 516")
 anon.close()
+early = tls_context().wrap_socket(socket.create_connection((HOST, PORT), timeout=10))
+early.sendall(b"NICK Nobody" + EOT + b"USER guest" + EOT + b"PASS" + EOT + b"WHO 1" + EOT + b"HELLO" + EOT)
+early.settimeout(5)
+check(early.recv(100).startswith(b"200 "), "commands before HELLO are ignored")
+early.close()
+guest.send("USER", "admin")
+guest.send("CLIENT", "Other/9.9 (x; y; z)")
+guest.send("PING")
+guest.expect(202)
+admin.send("INFO", guest.id)
+info = admin.expect(308)
+check(info is not None and info[5] == "guest" and info[8].startswith("TestClient/"),
+      "USER and CLIENT after login change nothing")
 
 print("Chat")
 admin.drain()
@@ -323,6 +355,27 @@ upload(guest, "/Uploads/mismatch.bin", other, stop_after=1_200_000)
 time.sleep(0.5)
 guest.send("PUT", "/Uploads/mismatch.bin", len(big), wired_checksum(big))
 check(guest.expect(522) is not None, "resume with different content gives 522 Checksum Mismatch")
+guest.send("PUT", "/Uploads/mismatch.bin", 1000, wired_checksum(other))
+check(guest.expect(522) is not None, "PUT smaller than the existing partial file gives 522")
+guest.send("LIST", "/Uploads")
+entries, _ = guest.collect(410, 411)
+check(any(e[0] == "/Uploads/mismatch.bin.WiredTransfer" and int(e[2]) == 1_200_000 for e in entries),
+      "a refused PUT leaves the partial file alone")
+
+print("Upload collisions")
+put = ("PUT /Uploads/twice.bin" + FS + "1000" + FS).encode() + EOT
+guest.sock.sendall(put + put)
+replies = [m for m in guest.drain(1.0) if m[0] in (400, 521)]
+check(sorted(m[0] for m in replies) == [400, 521], "two PUTs for one path in a row give one 400 and one 521")
+guest.send("PUT", "/Uploads/TWICE.bin", 1000, "")
+check(guest.expect(521) is not None, "PUT for a case variant of an upload in progress gives 521")
+guest.send("PUT", "/Uploads/twice.bin.WiredTransfer", 1000, "")
+check(guest.expect(521) is not None, "PUT onto the partial file of an upload in progress gives 521")
+for ready in (m[1] for m in replies if m[0] == 400):
+    s = transfer_socket(ready[2])
+    s.sendall(b"x" * 1000)
+    s.close()
+time.sleep(0.3)
 
 print("Drop box")
 upload(guest, "/Drop Box/secret.txt", b"for admins only")
@@ -377,6 +430,62 @@ r = guest.expect(400, timeout=10)
 check(r is not None, "queued download gets 400 when the slot frees up")
 s = transfer_socket(r[2]); s.close()
 
+print("Timeouts")
+if LOGIN_TIMEOUT is None:
+    print("  skipped: no timeouts given on the command line")
+else:
+    # The server looks for stalled transfers every 10 seconds.
+    tick = 10
+    quiet = tls_context().wrap_socket(socket.create_connection((HOST, PORT), timeout=10))
+    quiet.sendall(b"HELLO" + EOT)
+    took = seconds_until_closed(quiet, LOGIN_TIMEOUT + 5)
+    check(took is not None and took >= LOGIN_TIMEOUT - 1, "a connection that doesn't log in is closed after loginTimeout")
+    quiet.close()
+    quiet = tls_context().wrap_socket(socket.create_connection((HOST, PORT + 1), timeout=10))
+    took = seconds_until_closed(quiet, TRANSFER_TIMEOUT + 5)
+    check(took is not None and took >= TRANSFER_TIMEOUT - 1,
+          "a transfer connection that doesn't send TRANSFER is closed after transferTimeout")
+    quiet.close()
+    # Three transfers side by side: an upload and a download that stop, and an
+    # upload that keeps sending a little every second.
+    sockets = {}
+    for name, conn, command in (("stalled", guest, ("PUT", "/Uploads/stalled.bin", 1000, "")),
+                                ("slow", guest, ("PUT", "/Uploads/slow.bin", 1000, "")),
+                                ("unread", admin, ("GET", "/Uploads/big.bin", 0))):
+        conn.send(*command)
+        ready = conn.expect(400)
+        sockets[name] = transfer_socket(ready[2]) if ready else None
+    check(all(sockets.values()), "three transfers start")
+    if all(sockets.values()):
+        sockets["stalled"].sendall(b"x" * 10)
+        sent = 0
+        for _ in range(TRANSFER_TIMEOUT + tick + 3):
+            sockets["slow"].sendall(b"x" * 10)
+            sent += 10
+            time.sleep(1)
+        check(seconds_until_closed(sockets["stalled"], 1) is not None, "an upload that stops sending is ended after transferTimeout")
+        sockets["unread"].settimeout(5)
+        received, closed = 0, False
+        try:
+            while not closed:
+                chunk = sockets["unread"].recv(1 << 20)
+                received += len(chunk)
+                closed = not chunk
+        except socket.timeout:
+            pass
+        except (ssl.SSLError, OSError):
+            closed = True
+        check(closed and received < len(big), "a download that isn't read is ended after transferTimeout")
+        sockets["slow"].sendall(b"x" * (1000 - sent))
+        seconds_until_closed(sockets["slow"], 5)
+        guest.send("STAT", "/Uploads/slow.bin")
+        st = guest.expect(402)
+        check(st is not None and st[2] == "1000", "an upload that keeps sending slowly is not ended")
+    for s in sockets.values():
+        if s:
+            s.close()
+    admin.drain(); guest.drain()
+
 print("Accounts")
 admin.drain(); guest.drain()
 guest.send("USERS")
@@ -407,6 +516,32 @@ check(g is not None and g[0] == "friends" and len(g) == 24, "READGROUP returns g
 admin.send("DELETEUSER", "nobody")
 check(admin.expect(513) is not None, "DELETEUSER unknown gives 513")
 
+print("Elevation")
+mod_privileges = [0] * 23
+mod_privileges[11:14] = [1, 1, 1]               # create-, edit- and delete-accounts
+mod_privileges[18] = 1000                       # download-speed
+admin.send("CREATEUSER", "mod", sha1("pw"), "", *mod_privileges)
+mod = Conn("mod", "pw", nick="Mod")
+mod.send("EDITUSER", "mod", sha1("pw"), "friends", *mod_privileges)
+check(mod.expect(516) is not None, "without elevate-privileges, joining a group with more privileges gives 516")
+mod.send("CREATEUSER", "mole", "", "friends", *mod_privileges)
+check(mod.expect(516) is not None, "without elevate-privileges, creating an account in such a group gives 516")
+unlimited = list(mod_privileges)
+unlimited[18] = 0
+mod.send("CREATEUSER", "fast", "", "", *unlimited)
+check(mod.expect(516) is not None, "without elevate-privileges, granting a looser speed limit gives 516")
+mod.send("CREATEUSER", "peer", "", "", *mod_privileges)
+mod.send("READUSER", "peer")
+check(mod.expect(600) is not None, "without elevate-privileges, granting what the editor holds works")
+mod.send("READUSER", "admin")
+check(mod.expect(516) is not None, "without elevate-privileges, reading an account with more privileges gives 516")
+admin.send("CREATEGROUP", "parked", *mod_privileges)
+admin.send("EDITUSER", "alice", sha1("pw"), "parked", *([1] * 18 + [0] * 5))
+mod.send("DELETEGROUP", "parked")
+check(mod.expect(516) is not None, "without elevate-privileges, deleting a group whose members would gain privileges gives 516")
+admin.send("EDITUSER", "alice", sha1("pw"), "friends", *([0] * 23))
+mod.close()
+
 print("Kick / ban")
 admin.drain(); guest.drain(); alice.drain()
 guest.send("KICK", alice.id, "go")
@@ -417,6 +552,31 @@ admin.send("KICK", alice.id, "bye")
 k = guest.expect(306)
 check(k == [str(alice.id), str(admin.id), "bye"], "KICK broadcasts 306")
 check(alice.recv(2) is not None and alice.recv(2) is None, "kicked client is disconnected")
+deaf = Conn(nick="Deaf")
+deaf.send("ICON", 0, "A" * 200_000)
+admin.drain(1.0); guest.drain()
+for _ in range(40):
+    deaf.send("WHO", 1)     # far more replies than the socket buffers hold, and none of them read
+time.sleep(1.0)
+admin.send("KICK", deaf.id, "bye")
+check(admin.expect(306) is not None, "KICK of a client that isn't reading broadcasts 306")
+deaf.send("MSG", admin.id, "still here")
+check(admin.expect(305, timeout=1) is None, "a kicked client's commands are ignored")
+admin.send("KICK", deaf.id, "again")
+check(admin.expect(512) is not None, "a kicked client can't be kicked again")
+time.sleep(6)               # longer than the server waits for its last writes to go out
+deaf.sock.settimeout(5)
+received, closed = 0, False
+try:
+    while not closed:
+        chunk = deaf.sock.recv(1 << 20)
+        received += len(chunk)
+        closed = not chunk
+except socket.timeout:
+    pass
+except (ssl.SSLError, OSError):
+    closed = True
+check(closed and received < 20_000_000, "a kicked client that isn't reading is disconnected without waiting for it")
 admin.send("BAN", guest.id, "banned!")
 check(admin.expect(307) == [str(guest.id), str(admin.id), "banned!"], "BAN broadcasts 307")
 time.sleep(0.3)

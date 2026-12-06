@@ -428,7 +428,10 @@ namespace Swirl.Windows
     {
         private readonly TextBox nick, status, downloads;
         private readonly PictureBox iconPreview;
+        private readonly Label fontPreview;
         private byte[] icon;
+        private string fontName;
+        private float fontSize;
 
         public SettingsForm()
         {
@@ -455,6 +458,13 @@ namespace Swirl.Windows
             var chooseFolder = new Button { Text = "Choose…", AutoSize = true };
             var downloadsRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
             downloadsRow.Controls.AddRange(new Control[] { downloads, chooseFolder });
+            fontName = AppSettings.ChatFontName;
+            fontSize = AppSettings.ChatFontSize;
+            fontPreview = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, Dpi.S(6), Dpi.S(8), 0), UseMnemonic = false };
+            var chooseFont = new Button { Text = "Choose…", AutoSize = true };
+            var resetFont = new Button { Text = "Reset", AutoSize = true };
+            var fontRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+            fontRow.Controls.AddRange(new Control[] { fontPreview, chooseFont, resetFont });
 
             int row = 0;
             Action<string, Control> add = (caption, control) =>
@@ -467,7 +477,8 @@ namespace Swirl.Windows
             add("Status:", status);
             add("Icon:", iconRow);
             add("Download to:", downloadsRow);
-            var note = new Label { Text = "Changes apply to open connections right away.", AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(0, Dpi.S(10), 0, 0) };
+            add("Chat text:", fontRow);
+            var note = new Label { Text = "Changes apply to open connections right away.\nThe chat font is used for chat, private messages and news;\nCtrl+plus and Ctrl+minus change its size too.", AutoSize = true, ForeColor = SystemColors.GrayText, Margin = new Padding(0, Dpi.S(10), 0, 0) };
             grid.Controls.Add(note, 1, row++);
 
             var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill, Margin = new Padding(0, Dpi.S(12), 0, 0) };
@@ -505,8 +516,34 @@ namespace Swirl.Windows
                     if (dialog.ShowDialog(this) == DialogResult.OK) downloads.Text = dialog.SelectedPath;
                 }
             };
+            chooseFont.Click += (s, e) =>
+            {
+                // The starting font must stay alive while the dialog is open (it reads it
+                // when it appears), so it's disposed only after the dialog closes.
+                using (var current = new Font(fontName, fontSize))
+                using (var dialog = new FontDialog
+                {
+                    ShowEffects = false, FontMustExist = true, AllowVerticalFonts = false,
+                    MinSize = (int)AppSettings.MinChatFontSize, MaxSize = (int)AppSettings.MaxChatFontSize,
+                    Font = current,
+                })
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    fontName = dialog.Font.FontFamily.Name;
+                    fontSize = dialog.Font.SizeInPoints;
+                    UpdateFontPreview();
+                }
+            };
+            resetFont.Click += (s, e) =>
+            {
+                fontName = AppSettings.DefaultChatFontName;
+                fontSize = AppSettings.DefaultChatFontSize;
+                UpdateFontPreview();
+            };
             ok.Click += (s, e) =>
             {
+                AppSettings.ChatFontName = fontName;
+                AppSettings.ChatFontSize = fontSize;
                 AppSettings.Nick = nick.Text.Trim();
                 AppSettings.Status = status.Text.Trim();
                 AppSettings.Icon = icon;
@@ -514,6 +551,15 @@ namespace Swirl.Windows
                 AppSettings.Save();
             };
             UpdatePreview();
+            UpdateFontPreview();
+        }
+
+        private void UpdateFontPreview()
+        {
+            var old = fontPreview.Font;
+            fontPreview.Font = new Font(fontName, fontSize);
+            fontPreview.Text = fontName + ", " + fontSize.ToString("0.#") + " pt";
+            if (old != Font) old.Dispose();
         }
 
         private void UpdatePreview()

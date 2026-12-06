@@ -17,8 +17,14 @@ struct ServerView: View {
         } detail: {
             // A fresh identity per selection makes the detail pane redraw
             // reliably when switching between different kinds of views.
-            detail
-                .id(model.selection)
+            VStack(spacing: 0) {
+                if session.isReconnecting {
+                    ReconnectBanner(session: session)
+                    Divider()
+                }
+                detail
+                    .id(model.selection)
+            }
         }
         .navigationTitle(session.serverInfo?.name ?? "Swirl")
         .navigationSubtitle(subtitle)
@@ -75,6 +81,7 @@ struct ServerView: View {
     }
 
     private var subtitle: String {
+        if session.isReconnecting { return "\(session.host) — reconnecting…" }
         let count = session.users.count
         return "\(session.host) — \(count) user\(count == 1 ? "" : "s") online"
     }
@@ -166,6 +173,37 @@ struct ServerView: View {
         Text(text)
             .foregroundColor(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+/// Shown above the content while a dropped connection is being re-established.
+struct ReconnectBanner: View {
+    let session: WiredSession
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            HStack(spacing: 10) {
+                Image(systemName: "wifi.exclamationmark")
+                    .foregroundColor(.orange)
+                Text(message(at: context.date))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+                Button("Reconnect Now") { session.reconnectNow() }
+                Button("Disconnect") { session.disconnect() }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.orange.opacity(0.14))
+        }
+    }
+
+    private func message(at now: Date) -> String {
+        guard case .reconnecting(let next) = session.status else { return "" }
+        let seconds = Int(next.timeIntervalSince(now).rounded(.up))
+        var text = "Connection to \(session.host) lost. "
+        text += seconds > 0 ? "Reconnecting in \(seconds) s" : "Reconnecting now"
+        if session.reconnectAttempt > 1 { text += " (attempt \(session.reconnectAttempt))" }
+        return text + "…"
     }
 }
 #endif
