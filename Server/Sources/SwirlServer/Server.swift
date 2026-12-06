@@ -280,6 +280,10 @@ final class ControlHandler: ChannelInboundHandler {
     private var context: ChannelHandlerContext?
     /// Commands that were read but can't be handled yet.
     private var held = CircularBuffer<ByteBuffer>()
+    /// True while a command is being handled on the event loop. One flush of
+    /// a long reply can make the connection unwritable and writable again,
+    /// which must not start the next command in the middle of that reply.
+    private var handling = false
 
     init(server: WiredServer) { self.server = server }
 
@@ -315,6 +319,7 @@ final class ControlHandler: ChannelInboundHandler {
         let frame = unwrapInboundIn(data)
         if held.isEmpty && canHandleNext(context) {
             handle(frame)
+            proceed()
         } else {
             held.append(frame)
         }
@@ -322,15 +327,17 @@ final class ControlHandler: ChannelInboundHandler {
 
     private func handle(_ frame: ByteBuffer) {
         guard let client, let command = Command(frame: frame) else { return }
+        handling = true
+        defer { handling = false }
         server.handle(command, from: client)
     }
 
     /// Handles what was held as far as possible, and reads on only when
     /// nothing is in the way. Handling a command can change both conditions,
-    /// which calls this again from inside the loop; that inner call then
-    /// finds nothing it may handle.
+    /// which calls this again while the command is being handled; that
+    /// inner call does nothing, and this is run again after the command.
     private func proceed() {
-        guard let context else { return }
+        guard let context, !handling else { return }
         while canHandleNext(context), let frame = held.popFirst() { handle(frame) }
         _ = context.channel.setOption(ChannelOptions.autoRead, value: held.isEmpty && canHandleNext(context))
     }

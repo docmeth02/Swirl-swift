@@ -691,6 +691,21 @@ for round in range(5):
     entries, _ = admin.collect(410, 411)
     stale += any(e[0] == "/Uploads/Bulk" for e in entries)
 check(stale == 0, "a LIST sent right behind a DELETE doesn't show what was deleted")
+big = [Conn(nick="Big"), Conn(nick="Bigger")]
+for b in big:
+    b.send("ICON", 0, "A" * 100_000)    # two entries of the user list that each fill a flush of the reply
+admin.drain(1.0); guest.drain(); alice.drain(); big[0].drain(1.0)
+big[0].sock.sendall(b"LIST /" + EOT + b"WHO 1" + EOT + b"PING" + EOT)
+codes = []
+while 202 not in codes:
+    m = big[0].recv()
+    if m is None:
+        break
+    codes.append(m[0])
+check(codes[-2:] == [311, 202], "a command that was waiting isn't answered in the middle of a long reply")
+for b in big:
+    b.close()
+admin.drain(); guest.drain(); alice.drain()
 
 print("Slow readers")
 flood = Conn(nick="Flood")
