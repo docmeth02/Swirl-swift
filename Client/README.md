@@ -67,7 +67,7 @@ Sources/SwirlKit/   protocol engine, no UI: builds and tests on any platform
   Session.swift       all session state and commands
   Models.swift        users, chats, files, transfers, privileges, accounts
 Sources/Swirl/      the SwiftUI app
-Tests/SwirlKitTests/ integration tests against a live server
+Tests/SwirlKitTests/ tests, most of them against a live server
 ```
 
 `WiredSession` holds the whole client state as plain structs and calls
