@@ -86,6 +86,18 @@ namespace Swirl.Core
         private readonly Dictionary<string, List<FileItem>> pendingListings = new Dictionary<string, List<FileItem>>();
         private readonly Dictionary<string, List<Action<DirectoryListing>>> listCallbacks = new Dictionary<string, List<Action<DirectoryListing>>>();
         private List<FileItem> pendingSearch = new List<FileItem>();
+        /// <summary>
+        /// SEARCH commands that haven't been answered, by a 421 or an error.
+        /// Only the last one's results are shown.
+        /// </summary>
+        private int searchesUnderWay;
+        /// <summary>NEWS commands whose list hasn't ended (321).</summary>
+        private int newsListsUnderWay;
+        /// <summary>
+        /// News posted (322) in that time. A list replaces <see cref="News"/>,
+        /// and may or may not have them.
+        /// </summary>
+        private List<NewsPost> newsPostedMeanwhile = new List<NewsPost>();
         private readonly Dictionary<string, List<Action<RemoteFileInfo, string>>> statCallbacks = new Dictionary<string, List<Action<RemoteFileInfo, string>>>();
         private readonly Dictionary<uint, List<Action<UserInfo>>> infoCallbacks = new Dictionary<uint, List<Action<UserInfo>>>();
         private readonly Dictionary<string, List<Action<AccountSpec, string>>> accountCallbacks = new Dictionary<string, List<Action<AccountSpec, string>>>();
@@ -423,23 +435,32 @@ namespace Swirl.Core
             pendingGroupAccounts = new List<string>();
             quietFolders.Clear();
             listCallbacks.Clear();
+            var stats = statCallbacks.Values.SelectMany(callbacks => callbacks).ToList();
             statCallbacks.Clear();
             infoCallbacks.Clear();
+            var accounts = accountCallbacks.Values.SelectMany(callbacks => callbacks).ToList();
             accountCallbacks.Clear();
             privateChatInvites.Clear();
             SearchResults = null;
             Searching = false;
+            searchesUnderWay = 0;
+            newsListsUnderWay = 0;
+            newsPostedMeanwhile = new List<NewsPost>();
             lastCommand = lastKey = null;
             if (!keepPublicChat) MyId = 0;
             RoomsChanged?.Invoke();
             TransfersChanged?.Invoke();
             ConversationsChanged?.Invoke();
+            SearchChanged?.Invoke();
             if (!keepPublicChat)
             {
                 NewsChanged?.Invoke();
                 AccountsChanged?.Invoke();
-                SearchChanged?.Invoke();
             }
+            // Whoever waits for an answer is told that none will come. Last, so
+            // that what they do in turn finds the state reset.
+            foreach (var callback in stats) callback(null, "Disconnected");
+            foreach (var callback in accounts) callback(null, "Disconnected");
         }
 
         private void Send(string name, string key, params string[] fields)
@@ -496,15 +517,8 @@ namespace Swirl.Core
                     if (pendingNews == null) pendingNews = new List<NewsPost>();
                     pendingNews.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
                     break;
-                case 321:
-                    News = pendingNews ?? new List<NewsPost>();
-                    pendingNews = null;
-                    NewsChanged?.Invoke();
-                    break;
-                case 322:
-                    News.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
-                    NewsChanged?.Invoke();
-                    break;
+                case 321: OnNewsDone(); break;
+                case 322: OnNewsPosted(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] }); break;
                 case 330: OnPrivateChatCreated(m); break;
                 case 331: OnInvited(m); break;
                 case 332: AddLine(m.Id(0), ChatLineKind.Event, NickOf(m.Id(1)) + " declined the invitation.", "", 0); break;
@@ -532,12 +546,7 @@ namespace Swirl.Core
                         if (item != null) pendingSearch.Add(item);
                         break;
                     }
-                case 421:
-                    SearchResults = pendingSearch;
-                    pendingSearch = new List<FileItem>();
-                    Searching = false;
-                    SearchChanged?.Invoke();
-                    break;
+                case 421: OnSearchDone(false); break;
                 case 600: OnAccount(m, false); break;
                 case 601: OnAccount(m, true); break;
                 case 602:
@@ -595,10 +604,59 @@ namespace Swirl.Core
             loginCompletion = null;
             connection?.Send("WHO", "1");
             connection?.Send("PRIVILEGES");
+            // Nothing asked for before this login is still to be answered,
+            // whether it went out on the old connection or on none.
+            searchesUnderWay = 0;
+            pendingSearch = new List<FileItem>();
+            if (Searching)
+            {
+                Searching = false;
+                SearchChanged?.Invoke();
+            }
+            pendingNews = null;
+            newsPostedMeanwhile = new List<NewsPost>();
+            newsListsUnderWay = 1;
             connection?.Send("NEWS");
             connection?.Send("BANNER");
             StatusChanged?.Invoke();
             completion?.Invoke(true, null);
+        }
+
+        private void OnNewsPosted(NewsPost post)
+        {
+            News.Add(post);
+            if (newsListsUnderWay > 0) newsPostedMeanwhile.Add(post);
+            NewsChanged?.Invoke();
+        }
+
+        private void OnNewsDone()
+        {
+            var posts = new List<NewsPost>(pendingNews ?? new List<NewsPost>());
+            foreach (var post in newsPostedMeanwhile)
+            {
+                if (!posts.Any(p => p.Nick == post.Nick && p.Date == post.Date && p.Text == post.Text)) posts.Add(post);
+            }
+            News = posts;
+            pendingNews = null;
+            newsListsUnderWay = Math.Max(0, newsListsUnderWay - 1);
+            if (newsListsUnderWay == 0) newsPostedMeanwhile = new List<NewsPost>();
+            NewsChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// A 421, or an error, ends one search. Results are shown for the last
+        /// one sent only, and only if the search wasn't cleared since.
+        /// </summary>
+        private void OnSearchDone(bool failed)
+        {
+            searchesUnderWay = Math.Max(0, searchesUnderWay - 1);
+            if (searchesUnderWay == 0 && Searching)
+            {
+                if (!failed) SearchResults = pendingSearch;
+                Searching = false;
+            }
+            pendingSearch = new List<FileItem>();
+            SearchChanged?.Invoke();
         }
 
         private string NickOf(uint id)
@@ -926,6 +984,29 @@ namespace Swirl.Core
                         ListingChanged?.Invoke(key);
                         break;
                     }
+                case "INFO":
+                    {
+                        // The key is the user's id. The message names the user.
+                        uint userId;
+                        if (uint.TryParse(key, out userId))
+                        {
+                            infoCallbacks.Remove(userId);
+                            key = NickOf(userId);
+                        }
+                        break;
+                    }
+                case "SEARCH":
+                    OnSearchDone(true);
+                    break;
+                case "NEWS":
+                    // No list will come for this one.
+                    newsListsUnderWay = Math.Max(0, newsListsUnderWay - 1);
+                    if (newsListsUnderWay == 0) newsPostedMeanwhile = new List<NewsPost>();
+                    break;
+                case "CLEARNEWS":
+                    // The list was emptied here when the command went out.
+                    ReloadNews();
+                    break;
                 case "FOLDER":
                     if (quietFolders.Remove(key)) return;
                     break;
@@ -1086,7 +1167,7 @@ namespace Swirl.Core
             List<Action<UserInfo>> list;
             if (!infoCallbacks.TryGetValue(userId, out list)) infoCallbacks[userId] = list = new List<Action<UserInfo>>();
             list.Add(completion);
-            Send("INFO", NickOf(userId), userId.ToString());
+            Send("INFO", userId.ToString(), userId.ToString());
         }
 
         public void Kick(uint userId, string reason) => Send("KICK", NickOf(userId), userId.ToString(), reason ?? "");
@@ -1096,7 +1177,9 @@ namespace Swirl.Core
 
         public void ReloadNews()
         {
-            pendingNews = null;
+            // A list that is arriving is left to arrive.
+            if (newsListsUnderWay == 0) pendingNews = null;
+            newsListsUnderWay++;
             Send("NEWS", "");
         }
 
@@ -1148,8 +1231,10 @@ namespace Swirl.Core
                 ClearSearch();
                 return;
             }
+            SearchResults = null;
             pendingSearch = new List<FileItem>();
             Searching = true;
+            searchesUnderWay++;
             Send("SEARCH", "", query);
             SearchChanged?.Invoke();
         }
