@@ -140,9 +140,12 @@ final class DataConnection {
 
     /// `progress` gets the number of new bytes; `completion` fires once, with
     /// nil when every byte made it across, unless the connection is cancelled
-    /// before it is made. The file handle in `mode` is the connection's from
-    /// here on: it is closed where it is used, on the event loop, when the
-    /// channel ends or is given up.
+    /// before it is made. The file handle in `mode` is the connection's alone
+    /// from here on. Its handler closes it where it is used, on the event
+    /// loop, when the channel ends or is given up; nobody else may, because
+    /// two closes from two threads can close a descriptor twice, and the
+    /// second time it may be someone else's. If no channel is ever made, the
+    /// handle closes itself when it is let go of.
     ///
     /// `address` is an address, not a host name: looking the name up again
     /// could lead to another machine, or to the same one by a route the
