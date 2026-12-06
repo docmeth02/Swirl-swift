@@ -105,7 +105,19 @@ namespace Swirl.Core
         private List<string> pendingGroupAccounts = new List<string>();
         private readonly Queue<uint?> privateChatInvites = new Queue<uint?>();
         private readonly HashSet<string> quietFolders = new HashSet<string>();
-        private string lastCommand, lastKey;
+        /// <summary>A command that was sent and whose outcome isn't known yet.</summary>
+        private sealed class SentCommand
+        {
+            public string Name;
+            public string Key;
+            public DateTime Sent = DateTime.UtcNow;
+        }
+        /// <summary>
+        /// Wired errors don't say which command they answer, so the commands still
+        /// open are kept here, oldest first, and an error goes to the first one
+        /// that can produce it (see <see cref="TakeCommand"/>).
+        /// </summary>
+        private readonly List<SentCommand> unanswered = new List<SentCommand>();
 
         private sealed class Runtime
         {
@@ -395,8 +407,7 @@ namespace Swirl.Core
         {
             if (Status != ConnectionStatus.Connected || connection == null) return;
             awaitingPong = true;
-            // Sent directly so it doesn't disturb which command errors are matched to.
-            connection.Send("PING");
+            Send("PING", "");
             ScheduleKeepalive(PongTimeout, PongMissed);
         }
 
@@ -483,7 +494,7 @@ namespace Swirl.Core
             searchesUnderWay = 0;
             newsListsUnderWay = 0;
             newsPostedMeanwhile = new List<NewsPost>();
-            lastCommand = lastKey = null;
+            unanswered.Clear();
             if (!keepPublicChat) MyId = 0;
             RoomsChanged?.Invoke();
             TransfersChanged?.Invoke();
@@ -502,9 +513,110 @@ namespace Swirl.Core
 
         private void Send(string name, string key, params string[] fields)
         {
-            lastCommand = name;
-            lastKey = key ?? "";
+            DropUnansweredCommands();
+            unanswered.Add(new SentCommand { Name = name, Key = key ?? "" });
             connection?.Send(name, fields);
+            // A command that succeeds without a reply is followed by a PING. The
+            // 202 for it comes after any error the command caused, so it tells
+            // when the command is settled.
+            if (name != "PING" && !AnsweredCommands.Contains(name)) Send("PING", "");
+        }
+
+        // MARK: Matching replies to commands
+
+        /// <summary>
+        /// Commands a server answers with a message of their own when they
+        /// succeed. The others succeed silently; <see cref="Send"/> puts a PING behind them.
+        /// </summary>
+        private static readonly HashSet<string> AnsweredCommands = new HashSet<string>
+        {
+            "GET", "PUT", "STAT", "LIST", "SEARCH", "INFO", "WHO", "NEWS", "PRIVCHAT",
+            "READUSER", "READGROUP", "USERS", "GROUPS", "PING",
+        };
+
+        /// <summary>
+        /// The errors each command can come back with, from RFC 2 §6.2 and from
+        /// what servers do in practice. 500 to 503 can follow any command.
+        /// </summary>
+        private static readonly Dictionary<string, int[]> PossibleErrors = new Dictionary<string, int[]>
+        {
+            { "SAY", new[] { 516 } }, { "ME", new[] { 516 } }, { "TOPIC", new[] { 516 } }, { "BROADCAST", new[] { 516 } },
+            { "MSG", new[] { 512 } }, { "WHO", new[] { 516 } }, { "INVITE", new[] { 512, 516 } }, { "JOIN", new[] { 516 } },
+            { "INFO", new[] { 512, 516 } }, { "KICK", new[] { 512, 515, 516 } }, { "BAN", new[] { 512, 515, 516 } },
+            { "POST", new[] { 516 } }, { "CLEARNEWS", new[] { 516 } },
+            { "LIST", new[] { 520 } }, { "STAT", new[] { 520 } }, { "SEARCH", new[] { 520 } },
+            { "GET", new[] { 516, 520, 523 } }, { "PUT", new[] { 516, 520, 521, 522, 523 } },
+            { "FOLDER", new[] { 516, 520, 521 } }, { "DELETE", new[] { 516, 520 } }, { "MOVE", new[] { 516, 520, 521 } },
+            { "COMMENT", new[] { 516, 520, 521 } }, { "TYPE", new[] { 516, 520 } },
+            { "USERS", new[] { 516 } }, { "GROUPS", new[] { 516 } },
+            { "READUSER", new[] { 513, 516 } }, { "READGROUP", new[] { 513, 516 } },
+            { "CREATEUSER", new[] { 513, 514, 516 } }, { "CREATEGROUP", new[] { 514, 516 } },
+            { "EDITUSER", new[] { 513, 516 } }, { "EDITGROUP", new[] { 513, 516 } },
+            { "DELETEUSER", new[] { 513, 516 } }, { "DELETEGROUP", new[] { 513, 516 } },
+        };
+
+        private static bool CanFail(string name, int code)
+        {
+            if (name == "PING") return false;
+            if (code >= 500 && code <= 503) return true;
+            int[] codes;
+            return PossibleErrors.TryGetValue(name, out codes) && Array.IndexOf(codes, code) >= 0;
+        }
+
+        /// <summary>
+        /// How long a command stays open without an answer. One that a server
+        /// never answers would otherwise collect every later error it could
+        /// have caused.
+        /// </summary>
+        private static readonly TimeSpan AnswerLifetime = TimeSpan.FromSeconds(30);
+
+        private void DropUnansweredCommands()
+        {
+            var cutoff = DateTime.UtcNow - AnswerLifetime;
+            if (unanswered.Count == 0 || unanswered[0].Sent >= cutoff) return;
+            foreach (var old in unanswered)
+            {
+                if (old.Sent < cutoff && old.Name == "FOLDER") quietFolders.Remove(old.Key);
+            }
+            unanswered.RemoveAll(sent => sent.Sent < cutoff);
+        }
+
+        /// <summary>
+        /// Notes that the answer to a command arrived: to the oldest open one with
+        /// one of these names and, if <paramref name="key"/> isn't null, this key.
+        /// </summary>
+        private void NoteAnswer(string key, params string[] names)
+        {
+            int index = unanswered.FindIndex(sent => Array.IndexOf(names, sent.Name) >= 0 && (key == null || sent.Key == key));
+            if (index >= 0) Settle(index);
+        }
+
+        /// <summary>The command an error with this code belongs to: the oldest open one that can produce it.</summary>
+        private SentCommand TakeCommand(int code)
+        {
+            DropUnansweredCommands();
+            int index = unanswered.FindIndex(sent => CanFail(sent.Name, code));
+            if (index < 0) return null;
+            var taken = unanswered[index];
+            Settle(index);
+            return taken;
+        }
+
+        /// <summary>
+        /// Closes the command at <paramref name="index"/>, and with it the commands
+        /// before it that succeed silently: a server that answers in order, as the
+        /// original does, would have sent an error for one of those first. Commands
+        /// with a reply of their own stay open until it comes.
+        /// </summary>
+        private void Settle(int index)
+        {
+            var earlier = unanswered.GetRange(0, index);
+            foreach (var passed in earlier)
+            {
+                if (passed.Name == "FOLDER") quietFolders.Remove(passed.Key);
+            }
+            unanswered.RemoveRange(0, index + 1);
+            unanswered.InsertRange(0, earlier.Where(sent => AnsweredCommands.Contains(sent.Name)).ToList());
         }
 
         private void Notify(SessionNotification n) => Notification?.Invoke(n);
@@ -526,6 +638,23 @@ namespace Swirl.Core
 
         private void Handle(WiredMessage m)
         {
+            switch (m.Code)
+            {
+                case 202: NoteAnswer(null, "PING"); break;
+                case 308: NoteAnswer(null, "INFO"); break;
+                case 311: NoteAnswer(m[0], "WHO"); break;
+                case 321: NoteAnswer(null, "NEWS"); break;
+                case 330: NoteAnswer(null, "PRIVCHAT"); break;
+                case 400:
+                case 401: NoteAnswer(m[0], "GET", "PUT"); break;
+                case 402: NoteAnswer(m[0], "STAT"); break;
+                case 411: NoteAnswer(m[0], "LIST"); break;
+                case 421: NoteAnswer(null, "SEARCH"); break;
+                case 600: NoteAnswer(m[0], "READUSER"); break;
+                case 601: NoteAnswer(m[0], "READGROUP"); break;
+                case 611: NoteAnswer(null, "USERS"); break;
+                case 621: NoteAnswer(null, "GROUPS"); break;
+            }
             switch (m.Code)
             {
                 case 200: OnServerInformation(m); break;
@@ -675,6 +804,8 @@ namespace Swirl.Core
         private void OnLoginSucceeded(WiredMessage m)
         {
             MyId = m.Id(0);
+            // Nothing asked for before this login can still be answered.
+            unanswered.Clear();
             bool wasReconnecting = IsReconnecting;
             Status = ConnectionStatus.Connected;
             ReconnectAttempt = 0;
@@ -944,7 +1075,7 @@ namespace Swirl.Core
             if (me != null) room.Users.Add(me);
             Rooms[roomId] = room;
             uint? invite = privateChatInvites.Count > 0 ? privateChatInvites.Dequeue() : null;
-            if (invite.HasValue) connection?.Send("INVITE", invite.Value.ToString(), roomId.ToString());
+            if (invite.HasValue) Send("INVITE", NickOf(invite.Value), invite.Value.ToString(), roomId.ToString());
             RoomsChanged?.Invoke();
         }
 
@@ -1019,8 +1150,8 @@ namespace Swirl.Core
                 else FailLogin("The server refused the login: " + text + ".", permanent: true);
                 return;
             }
-            string command = lastCommand, key = lastKey ?? "";
-            lastCommand = lastKey = null;
+            var failed = TakeCommand(m.Code);
+            string command = failed?.Name, key = failed?.Key ?? "";
             switch (command)
             {
                 case "GET":
@@ -1114,7 +1245,9 @@ namespace Swirl.Core
                 { "EDITUSER", "Edit account" }, { "EDITGROUP", "Edit group" }, { "DELETEUSER", "Delete account" },
                 { "DELETEGROUP", "Delete group" }, { "READUSER", "Read account" }, { "READGROUP", "Read group" },
                 { "USERS", "List accounts" }, { "GROUPS", "List groups" }, { "SEARCH", "Search" },
-                { "INVITE", "Invite" }, { "JOIN", "Join" },
+                { "INVITE", "Invite" }, { "JOIN", "Join" }, { "DECLINE", "Decline" }, { "LEAVE", "Leave" },
+                { "SAY", "Chat" }, { "ME", "Chat" }, { "WHO", "User list" }, { "NEWS", "News" }, { "PRIVCHAT", "Private chat" },
+                { "NICK", "Nick" }, { "STATUS", "Status" }, { "ICON", "Icon" },
             };
             string label;
             if (!labels.TryGetValue(name, out label)) label = name;
@@ -1209,7 +1342,7 @@ namespace Swirl.Core
             Invitations.RemoveAll(i => i.Chat == invitation.Chat);
             Rooms[invitation.Chat] = new ChatRoom(invitation.Chat);
             Send("JOIN", "", invitation.Chat.ToString());
-            Send("WHO", "", invitation.Chat.ToString());
+            Send("WHO", invitation.Chat.ToString(), invitation.Chat.ToString());
             RoomsChanged?.Invoke();
         }
 
