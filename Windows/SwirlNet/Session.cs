@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Swirl.Core
@@ -255,16 +254,12 @@ namespace Swirl.Core
 
         private static string MakeClientVersion()
         {
-            string os = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows"
-                : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "Darwin" : "Linux";
-            string arch;
-            switch (RuntimeInformation.OSArchitecture)
-            {
-                case Architecture.X64: arch = "x86_64"; break;
-                case Architecture.X86: arch = "i386"; break;
-                case Architecture.Arm64: arch = "arm64"; break;
-                default: arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(); break;
-            }
+            // Plain Environment APIs, so the library needs nothing beyond .NET Framework 4.8.
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            string os = windows ? "Windows" : "Unix";
+            string cpu = (Environment.GetEnvironmentVariable("PROCESSOR_ARCHITEW6432")
+                          ?? Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? "").ToUpperInvariant();
+            string arch = cpu == "ARM64" ? "arm64" : Environment.Is64BitOperatingSystem ? "x86_64" : "i386";
             return "Swirl for Windows/1.0 (" + os + "; " + Environment.OSVersion.Version + "; " + arch + ")";
         }
 

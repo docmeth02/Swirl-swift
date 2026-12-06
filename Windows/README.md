@@ -36,19 +36,19 @@ client in `../Client` does.
    one NuGet package (the .NET Framework 4.8 reference assemblies), so it needs
    an internet connection once.
 
-The app ends up in `SwirlWin\bin\Debug\net48\Swirl.exe` (or `Release`). Copy
-the whole folder, `Swirl.exe` plus `SwirlNet.dll`, to run it elsewhere. Any
+The projects use the classic .NET Framework project format, which Visual
+Studio 2019 builds with its own MSBuild. Any .NET SDKs installed on the PC
+(even newer ones meant for later Visual Studio versions) don't affect it.
+
+The app ends up in `SwirlWin\bin\Debug\Swirl.exe` (or `Release`). Copy the
+whole folder, `Swirl.exe` plus `SwirlNet.dll`, to run it elsewhere. Any
 Windows 10 or 11 PC already has .NET Framework 4.8.
 
-If Visual Studio says *"The SDK 'Microsoft.NET.Sdk' specified could not be
-found"*, install the **.NET Core cross-platform development** workload too (or
-the .NET 5 SDK). The projects use the modern SDK-style format, which needs it.
+From a Developer Command Prompt, `msbuild Swirl.sln -restore` builds it too.
 
-From a command prompt, `dotnet build Swirl.sln` works as well.
-
-Everything is written in C# 7.3, the default language version Visual Studio
-2019 uses for .NET Framework 4.8 projects. The forms are built in code rather
-than with the designer, so they open as plain code files.
+Everything is written in C# 7.3, the language version Visual Studio 2019 uses
+for .NET Framework projects. The forms are built in code rather than with the
+designer, so they open as plain code files.
 
 ## Chat commands
 
@@ -65,7 +65,7 @@ than with the designer, so they open as plain code files.
 
 ```
 Swirl.sln
-SwirlNet/        protocol engine (.NET Standard 2.0, no UI)
+SwirlNet/        protocol engine (.NET Framework 4.8 class library, no UI)
   Wire.cs          framing, checksums, paths
   Connection.cs    TLS control and transfer connections (SslStream)
   Session.cs       all session state, commands and events
@@ -86,8 +86,8 @@ Tests/SwirlNet.Tests/  integration tests (not in the solution)
 `Tests/SwirlNet.Tests` logs in to a real server with two clients and checks
 chat, private chats, messages, news, info, kick, accounts, uploads and
 downloads (folders and resumes too), and search. That's 77 checks. It targets
-.NET 8, which Visual Studio 2019 can't open, so it isn't in the solution. Run
-it with the .NET 8 SDK:
+.NET 8 (it compiles SwirlNet's source directly), which Visual Studio 2019
+can't open, so it isn't in the solution. Run it with the .NET 8 SDK or newer:
 
 ```
 cd Tests\SwirlNet.Tests

@@ -1,37 +1,72 @@
-<Project Sdk="Microsoft.NET.Sdk">
-
-  <!-- Swirl for Windows: a Windows Forms client for Wired 1.1 servers. -->
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Classic .NET Framework project format: Visual Studio 2019 builds it with its
+  own MSBuild, whichever .NET SDKs are (or aren't) installed.
+-->
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{6E1D9C42-7B1A-4F0C-9E57-3C1B2A5D8F01}</ProjectGuid>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net48</TargetFramework>
-    <LangVersion>7.3</LangVersion>
     <RootNamespace>Swirl.Windows</RootNamespace>
     <AssemblyName>Swirl</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <LangVersion>7.3</LangVersion>
+    <FileAlignment>512</FileAlignment>
+    <Deterministic>true</Deterministic>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.0.0</Version>
-    <Product>Swirl</Product>
-    <Description>A Wired 1.1 client for Windows</Description>
-    <Copyright>Emily-Elizabeth Howard</Copyright>
+    <StartupObject>Swirl.Windows.Program</StartupObject>
   </PropertyGroup>
-
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType>full</DebugType>
+    <Optimize>false</Optimize>
+    <OutputPath>bin\Debug\</OutputPath>
+    <DefineConstants>DEBUG;TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+    <DebugType>pdbonly</DebugType>
+    <Optimize>true</Optimize>
+    <OutputPath>bin\Release\</OutputPath>
+    <DefineConstants>TRACE</DefineConstants>
+    <ErrorReport>prompt</ErrorReport>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
   <ItemGroup>
-    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
   </ItemGroup>
-
   <ItemGroup>
-    <!-- Lets the project build without the .NET Framework 4.8 Developer Pack
-         installed (and from the command line on any OS). Harmless in VS 2019. -->
-    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <!-- The forms are built in code; SubType keeps Visual Studio from opening the designer. -->
+    <Compile Include="AccountsPanel.cs"><SubType>Code</SubType></Compile>
+    <Compile Include="AppSettings.cs" />
+    <Compile Include="ChatPanel.cs"><SubType>Code</SubType></Compile>
+    <Compile Include="FilesPanel.cs"><SubType>Code</SubType></Compile>
+    <Compile Include="MainForm.cs"><SubType>Code</SubType></Compile>
+    <Compile Include="Program.cs" />
+    <Compile Include="UiHelpers.cs"><SubType>Code</SubType></Compile>
   </ItemGroup>
-
   <ItemGroup>
-    <ProjectReference Include="..\SwirlNet\SwirlNet.csproj" />
+    <None Include="app.manifest" />
   </ItemGroup>
-
-  <!-- Code-only forms: keep Visual Studio from opening them in the designer. -->
   <ItemGroup>
-    <Compile Update="**\*.cs" SubType="Code" />
+    <ProjectReference Include="..\SwirlNet\SwirlNet.csproj">
+      <Project>{2B8F4E63-1D9A-4C7E-8A35-5F0C6B7D9E12}</Project>
+      <Name>SwirlNet</Name>
+    </ProjectReference>
   </ItemGroup>
-
+  <ItemGroup>
+    <!-- Lets it build even without the .NET Framework 4.8 Developer Pack installed. -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies">
+      <Version>1.0.3</Version>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>
