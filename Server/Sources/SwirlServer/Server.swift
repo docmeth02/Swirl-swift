@@ -102,6 +102,7 @@ public final class WiredServer {
         timers.append(loop.scheduleRepeatedTask(initialDelay: .seconds(10), delay: .seconds(10)) { [unowned self] _ in
             self.checkIdle()
             self.pruneBans()
+            self.removeStalledTransfers()
         })
         timers.append(loop.scheduleRepeatedTask(initialDelay: .zero, delay: .minutes(10)) { [unowned self] _ in
             self.refreshStatistics()
@@ -268,11 +269,22 @@ final class ControlHandler: ChannelInboundHandler {
 
     private let server: WiredServer
     private var client: Client?
+    private var loginTimeout: Scheduled<Void>?
 
     init(server: WiredServer) { self.server = server }
 
     func channelActive(context: ChannelHandlerContext) {
-        client = server.clientConnected(context.channel)
+        let client = server.clientConnected(context.channel)
+        self.client = client
+        let seconds = server.config.loginTimeout
+        if seconds > 0 {
+            let channel = context.channel
+            loginTimeout = context.eventLoop.scheduleTask(in: .seconds(Int64(seconds))) {
+                guard !client.loggedIn else { return }
+                Log.info("Closing the connection from \(client.ip): no login within \(seconds) seconds")
+                channel.close(promise: nil)
+            }
+        }
         context.fireChannelActive()
     }
 
@@ -283,6 +295,7 @@ final class ControlHandler: ChannelInboundHandler {
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        loginTimeout?.cancel()
         if let client { server.clientDisconnected(client) }
         client = nil
         context.fireChannelInactive()

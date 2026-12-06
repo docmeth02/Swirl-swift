@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end test of a running Swirl server, speaking Wired 1.1 over TLS.
 
-Usage: integration_test.py <host> <port> <admin-password>
+Usage: integration_test.py <host> <port> <admin-password> [<login-timeout> <transfer-timeout>]
 
 The server should be freshly created (default accounts and folders) with
-totalDownloads set to 1 so queueing can be exercised.
+totalDownloads set to 1 so queueing can be exercised. To have the timeouts
+checked as well, set loginTimeout and transferTimeout to a few seconds in
+swirl.json and pass the same two numbers here.
 """
 import hashlib
 import os
@@ -15,6 +17,9 @@ import time
 
 EOT, FS, GS, RS = b"\x04", "\x1c", "\x1d", "\x1e"
 HOST, PORT, ADMIN_PASSWORD = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+if len(sys.argv) not in (4, 6):
+    sys.exit(__doc__)
+LOGIN_TIMEOUT, TRANSFER_TIMEOUT = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) == 6 else (None, None)
 
 failures = 0
 
@@ -124,6 +129,20 @@ def transfer_socket(key):
     s = tls_context().wrap_socket(raw)
     s.sendall(b"TRANSFER " + key.encode() + EOT)
     return s
+
+
+def seconds_until_closed(sock, limit):
+    """How long the server takes to close `sock`, or None if it is still open after `limit` seconds."""
+    start = time.time()
+    sock.settimeout(limit)
+    try:
+        while sock.recv(65536):
+            pass
+    except socket.timeout:
+        return None
+    except (ssl.SSLError, OSError):
+        pass
+    return time.time() - start
 
 
 def download(conn, path, offset=0):
@@ -375,6 +394,62 @@ s.close()
 r = guest.expect(400, timeout=10)
 check(r is not None, "queued download gets 400 when the slot frees up")
 s = transfer_socket(r[2]); s.close()
+
+print("Timeouts")
+if LOGIN_TIMEOUT is None:
+    print("  skipped: no timeouts given on the command line")
+else:
+    # The server looks for stalled transfers every 10 seconds.
+    tick = 10
+    quiet = tls_context().wrap_socket(socket.create_connection((HOST, PORT), timeout=10))
+    quiet.sendall(b"HELLO" + EOT)
+    took = seconds_until_closed(quiet, LOGIN_TIMEOUT + 5)
+    check(took is not None and took >= LOGIN_TIMEOUT - 1, "a connection that doesn't log in is closed after loginTimeout")
+    quiet.close()
+    quiet = tls_context().wrap_socket(socket.create_connection((HOST, PORT + 1), timeout=10))
+    took = seconds_until_closed(quiet, TRANSFER_TIMEOUT + 5)
+    check(took is not None and took >= TRANSFER_TIMEOUT - 1,
+          "a transfer connection that doesn't send TRANSFER is closed after transferTimeout")
+    quiet.close()
+    # Three transfers side by side: an upload and a download that stop, and an
+    # upload that keeps sending a little every second.
+    sockets = {}
+    for name, conn, command in (("stalled", guest, ("PUT", "/Uploads/stalled.bin", 1000, "")),
+                                ("slow", guest, ("PUT", "/Uploads/slow.bin", 1000, "")),
+                                ("unread", admin, ("GET", "/Uploads/big.bin", 0))):
+        conn.send(*command)
+        ready = conn.expect(400)
+        sockets[name] = transfer_socket(ready[2]) if ready else None
+    check(all(sockets.values()), "three transfers start")
+    if all(sockets.values()):
+        sockets["stalled"].sendall(b"x" * 10)
+        sent = 0
+        for _ in range(TRANSFER_TIMEOUT + tick + 3):
+            sockets["slow"].sendall(b"x" * 10)
+            sent += 10
+            time.sleep(1)
+        check(seconds_until_closed(sockets["stalled"], 1) is not None, "an upload that stops sending is ended after transferTimeout")
+        sockets["unread"].settimeout(5)
+        received, closed = 0, False
+        try:
+            while not closed:
+                chunk = sockets["unread"].recv(1 << 20)
+                received += len(chunk)
+                closed = not chunk
+        except socket.timeout:
+            pass
+        except (ssl.SSLError, OSError):
+            closed = True
+        check(closed and received < len(big), "a download that isn't read is ended after transferTimeout")
+        sockets["slow"].sendall(b"x" * (1000 - sent))
+        seconds_until_closed(sockets["slow"], 5)
+        guest.send("STAT", "/Uploads/slow.bin")
+        st = guest.expect(402)
+        check(st is not None and st[2] == "1000", "an upload that keeps sending slowly is not ended")
+    for s in sockets.values():
+        if s:
+            s.close()
+    admin.drain(); guest.drain()
 
 print("Accounts")
 admin.drain(); guest.drain()
