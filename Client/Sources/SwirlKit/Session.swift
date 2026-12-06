@@ -99,11 +99,15 @@ public final class WiredSession {
         var partialURL: URL?
         /// Keeps a download's local files to itself for as long as this is around.
         var names: DownloadNames.Claim?
+        /// The transfer's place among the GETs and PUTs sent, once its own
+        /// is out. Until then no answer from the server can be meant for it.
+        var asked: Int?
         var connection: DataConnection?
         var startDate = Date()
         var progress: ProgressAccumulator?
     }
     private var runtime: [UUID: TransferRuntime] = [:]
+    private var transfersAsked = 0
     private var changeScheduled = false
 
     // MARK: Keepalive and reconnecting
@@ -880,7 +884,7 @@ public final class WiredSession {
             // has its 400 can't be the one refused, and the same file may be
             // on its way a second time.
             if let key = command?.key,
-               let i = transfers.firstIndex(where: { $0.remotePath == key && $0.state == .preparing }) {
+               let i = waitingTransferIndex(key, kind: command?.name == "GET" ? .download : .upload, queued: false) {
                 transfers[i].state = .failed(text)
                 runtime[transfers[i].id] = nil
                 return
@@ -1261,8 +1265,14 @@ public final class WiredSession {
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state == .preparing else { return }
         transfers[i].offset = offset
         transfers[i].transferred = offset
+        markAsked(id)
         send("GET", [transfers[i].remotePath, String(offset)], key: transfers[i].remotePath)
         changed()
+    }
+
+    private func markAsked(_ id: UUID) {
+        transfersAsked += 1
+        runtime[id]?.asked = transfersAsked
     }
 
     /// Uploads a file or a whole folder into the remote folder `directory`.
@@ -1287,6 +1297,7 @@ public final class WiredSession {
             let checksum = Wired.checksum(of: local)
             self.queue.async {
                 guard let i = self.transfers.firstIndex(where: { $0.id == item.id }), self.transfers[i].state == .preparing else { return }
+                self.markAsked(item.id)
                 self.send("PUT", [remote, String(item.size), checksum], key: remote)
             }
         }
@@ -1311,14 +1322,20 @@ public final class WiredSession {
         changed()
     }
 
-    private func waitingTransferIndex(_ path: String) -> Int? {
-        transfers.firstIndex { t in
-            guard t.remotePath == path else { return false }
-            switch t.state {
-            case .preparing, .queued: return true
+    /// The transfer of `path` an answer from the server is for: of those
+    /// whose GET or PUT is out and has no 400 yet, the one that asked first.
+    /// The server names only the path, and answers in the order it was asked.
+    private func waitingTransferIndex(_ path: String, kind: TransferItem.Kind? = nil, queued: Bool = true) -> Int? {
+        func asked(_ i: Int) -> Int? { runtime[transfers[i].id]?.asked }
+        return transfers.indices.filter { i in
+            guard transfers[i].remotePath == path, asked(i) != nil else { return false }
+            if let kind, transfers[i].kind != kind { return false }
+            switch transfers[i].state {
+            case .preparing: return true
+            case .queued: return queued
             default: return false
             }
-        }
+        }.min { (asked($0) ?? 0) < (asked($1) ?? 0) }
     }
 
     private func transferQueued(_ m: WiredMessage) {

@@ -90,6 +90,21 @@ final class DownloadNameTests: XCTestCase {
         XCTAssertFalse(states[1].isActive)
     }
 
+    /// The first of two downloads of one file is still comparing its partial
+    /// file with the server's, so only the second has sent its GET.
+    func testAnAnswerIsNotForADownloadThatHasNotAskedYet() throws {
+        try Data(count: Wired.checksumLength).write(to: folder.appendingPathComponent("report.pdf.WiredTransfer"))
+        let item: FileItem? = FileItem(message: WiredMessage(code: 410, fields: ["/a/report.pdf", "0", "2000000"]))
+        let states: [TransferItem.State] = try session.queue.sync {
+            session.download(try XCTUnwrap(item))
+            session.download(try XCTUnwrap(item))
+            session.handle(WiredMessage(code: 523, fields: []))
+            return session.transfers.map(\.state)
+        }
+        XCTAssertEqual(states[0], .preparing)
+        XCTAssertFalse(states[1].isActive)
+    }
+
     /// The partial file can't be opened for writing: a folder is in its place.
     func testADownloadThatCannotWriteGivesItsNameBack() throws {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("report.pdf.WiredTransfer"), withIntermediateDirectories: true)
