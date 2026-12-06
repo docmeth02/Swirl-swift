@@ -406,6 +406,38 @@ check(g is not None and g[0] == "friends" and len(g) == 24, "READGROUP returns g
 admin.send("DELETEUSER", "nobody")
 check(admin.expect(513) is not None, "DELETEUSER unknown gives 513")
 
+print("Speed limit")
+privileges = [0] * 23
+privileges[4] = 1          # download
+privileges[18] = 20000     # download speed, bytes per second
+admin.send("CREATEUSER", "slow", sha1("pw"), "", *privileges)
+slow = Conn("slow", "pw", nick="Slow")
+slow.drain()
+slow.send("GET", "/Uploads/big.bin", 0)
+ready = slow.expect(400)
+early = later = 0
+if ready is not None:
+    start = time.time()
+    s = transfer_socket(ready[2])
+    s.settimeout(0.2)
+    while time.time() - start < 2.5:
+        try:
+            chunk = s.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        if time.time() - start < 0.5:
+            early += len(chunk)
+        else:
+            later += len(chunk)
+    s.close()
+slow.close()
+check(0 < early <= 25000 and 20000 <= later <= 60000,
+      "a limited download flows by the second (%d bytes at once, %d in the two seconds after)" % (early, later))
+admin.send("DELETEUSER", "slow")
+time.sleep(0.3)
+
 print("Kick / ban")
 admin.drain(); guest.drain(); alice.drain()
 guest.send("KICK", alice.id, "go")
