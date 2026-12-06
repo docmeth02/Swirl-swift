@@ -1493,6 +1493,17 @@ namespace Swirl.Core
                 TransferChanged?.Invoke(t);
                 return;
             }
+            // The server's transfer port, at the address the control connection
+            // reached the server by.
+            var address = this.connection?.RemoteAddress;
+            if (address == null || Port >= ushort.MaxValue)
+            {
+                t.State = TransferState.Failed;
+                t.Error = "There is no transfer port to connect to.";
+                runtime.Remove(t.Id);
+                TransferChanged?.Invoke(t);
+                return;
+            }
             t.State = TransferState.Connecting;
             t.Offset = offset;
             t.Transferred = offset;
@@ -1513,8 +1524,8 @@ namespace Swirl.Core
             // Not as a subtraction first: a download's size comes from the server's listing.
             long remaining = t.Size > offset ? t.Size - offset : 0;
             var task = t.Kind == TransferKind.Download
-                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, remaining, progress)
-                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, remaining, progress);
+                ? connection.DownloadAsync(address, Host, Port + 1, key, rt.PartialPath, offset, remaining, progress)
+                : connection.UploadAsync(address, Host, Port + 1, key, t.LocalPath, offset, remaining, progress);
             task.ContinueWith(done => post(() =>
             {
                 FlushProgress(t, rt);
