@@ -1357,12 +1357,26 @@ namespace Swirl.Core
             if (t == null) return;
             long offset = m.Long(1);
             var key = m[2];
+            Runtime rt;
+            if (!runtime.TryGetValue(t.Id, out rt)) runtime[t.Id] = rt = new Runtime();
+            // The server picks the offset, but only within what is known to be
+            // good: for a download, the part of the partial file that was asked
+            // to be kept; for an upload, the file itself.
+            long limit = t.Kind == TransferKind.Download
+                ? Math.Min(t.Offset, rt.PartialPath != null ? Wired.FileSize(rt.PartialPath) : 0)
+                : t.Size;
+            if (offset < 0 || offset > limit)
+            {
+                t.State = TransferState.Failed;
+                t.Error = "The server wants to continue at byte " + offset + ", which can't be right.";
+                runtime.Remove(t.Id);
+                TransferChanged?.Invoke(t);
+                return;
+            }
             t.State = TransferState.Connecting;
             t.Offset = offset;
             t.Transferred = offset;
 
-            Runtime rt;
-            if (!runtime.TryGetValue(t.Id, out rt)) runtime[t.Id] = rt = new Runtime();
             var connection = new DataConnection();
             rt.Connection = connection;
             rt.Start = DateTime.UtcNow;
@@ -1376,9 +1390,11 @@ namespace Swirl.Core
                     System.Threading.Tasks.Task.Delay(200).ContinueWith(_ => post(() => FlushProgress(t, rt)));
             };
 
+            // Not as a subtraction first: a download's size comes from the server's listing.
+            long remaining = t.Size > offset ? t.Size - offset : 0;
             var task = t.Kind == TransferKind.Download
-                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, Math.Max(0, t.Size - offset), progress)
-                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, Math.Max(0, t.Size - offset), progress);
+                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, remaining, progress)
+                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, remaining, progress);
             task.ContinueWith(done => post(() =>
             {
                 FlushProgress(t, rt);
