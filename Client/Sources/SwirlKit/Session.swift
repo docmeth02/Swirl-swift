@@ -383,7 +383,6 @@ public final class WiredSession {
     private func resetState(keepingPublicChat: Bool = false) {
         for (id, rt) in runtime {
             rt.connection?.cancel()
-            try? rt.handle?.close()
             if let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive {
                 transfers[i].state = .failed("Disconnected")
             }
@@ -1294,10 +1293,8 @@ public final class WiredSession {
     public func cancel(_ id: UUID) {
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         transfers[i].state = .cancelled
-        if let rt = runtime.removeValue(forKey: id) {
-            rt.connection?.cancel()
-            try? rt.handle?.close()
-        }
+        // The file is the connection's to close, when it has stopped using it.
+        runtime.removeValue(forKey: id)?.connection?.cancel()
         changed()
     }
 
@@ -1395,7 +1392,16 @@ public final class WiredSession {
         rt.startDate = Date()
         runtime[id] = rt
 
-        connection.start(host: host, port: port + 1, key: key, mode: mode,
+        // The server's transfer port, at the address the control connection
+        // reached the server by.
+        guard port < Int(UInt16.max), var address = self.connection?.remoteAddress else {
+            queue.async { [weak self] in
+                self?.transferFinished(id, error: ConnectionError("There is no transfer port to connect to."))
+            }
+            return
+        }
+        address.port = port + 1
+        connection.start(address: address, key: key, mode: mode,
                          progress: { accumulator.add($0) },
                          completion: { [weak self] error in
                              accumulator.flush()
@@ -1406,6 +1412,7 @@ public final class WiredSession {
 
     private func transferFinished(_ id: UUID, error: Error?) {
         let rt = runtime.removeValue(forKey: id)
+        // For a connection that was never made. One that was has closed the file itself.
         try? rt?.handle?.close()
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         if let error {
