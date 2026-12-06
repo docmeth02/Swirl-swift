@@ -77,6 +77,19 @@ final class DownloadNameTests: XCTestCase {
         XCTAssertEqual(localNames(), ["report.pdf", "report.pdf"])
     }
 
+    /// The first of two downloads of one file has its 400, the second is refused.
+    func testARefusalIsForTheDownloadStillWaitingForItsAnswer() {
+        download("/a/report.pdf")
+        download("/a/report.pdf")
+        let states: [TransferItem.State] = session.queue.sync {
+            session.handle(WiredMessage(code: 400, fields: ["/a/report.pdf", "0", "key"]))
+            session.handle(WiredMessage(code: 523, fields: []))
+            return session.transfers.map(\.state)
+        }
+        XCTAssertEqual(states[0], .connecting)
+        XCTAssertFalse(states[1].isActive)
+    }
+
     /// The partial file can't be opened for writing: a folder is in its place.
     func testADownloadThatCannotWriteGivesItsNameBack() throws {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("report.pdf.WiredTransfer"), withIntermediateDirectories: true)
