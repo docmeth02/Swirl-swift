@@ -85,7 +85,8 @@ namespace Swirl.Core
                 // find nothing to close yet, so it is looked for after each step.
                 var tcp = Net.Connect(host, port, 15000);
                 client = tcp;
-                var remote = tcp.Client.RemoteEndPoint as IPEndPoint;
+                // Close() sets the client's socket to null.
+                var remote = tcp.Client?.RemoteEndPoint as IPEndPoint;
                 remoteAddress = remote?.Address;
                 if (Volatile.Read(ref closed) != 0)
                 {
@@ -186,7 +187,7 @@ namespace Swirl.Core
     internal sealed class DataConnection
     {
         private volatile bool cancelled;
-        private TcpClient client;
+        private volatile TcpClient client;
 
         public bool Cancelled => cancelled;
 
