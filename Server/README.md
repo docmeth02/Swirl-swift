@@ -43,7 +43,7 @@ swirl passwd <user> <password> [--root <dir>] set a password ("" for none)
 | `news.json` | News posts. |
 | `banner.png` | Optional. Sent in reply to `BANNER`. |
 | `certificate.pem`, `private-key.pem` | TLS identity. Replace with your own if you like. |
-| `files/` | The shared files. Folder types and comments live in hidden `.wired` folders. |
+| `files/` | The shared files. Folder types and comments live in hidden `.wired` folders, in the original server's format, so a files folder can be carried over with them. |
 
 ### `swirl.json`
 
@@ -102,7 +102,9 @@ somewhere else (launchd needs full paths and doesn't expand `~`).
 
 ## Tests
 
-`Tests/integration_test.py` drives a running server over TLS through 82 checks
+`swift test` runs the unit tests, which need no server.
+
+`Tests/integration_test.py` drives a running server over TLS through checks
 covering every command. Run it against a fresh server root with
 `"totalDownloads": 1` in `swirl.json`:
 
