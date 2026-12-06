@@ -421,9 +421,9 @@ public final class WiredSession {
         case 400: transferReady(m)
         case 401: transferQueued(m)
         case 402: fileInfoReceived(m)
-        case 410: pendingListings[WiredPath.parent(m[0]), default: []].append(FileItem(message: m))
+        case 410: if let item = FileItem(message: m) { pendingListings[WiredPath.parent(item.path), default: []].append(item) }
         case 411: listingDone(m)
-        case 420: pendingSearch.append(FileItem(message: m))
+        case 420: if let item = FileItem(message: m) { pendingSearch.append(item) }
         case 421: searchResults = pendingSearch; pendingSearch = []; searching = false
         case 500...599: errorReceived(m)
         case 600: accountReceived(m, group: false)
@@ -939,7 +939,14 @@ public final class WiredSession {
     }
 
     private func downloadFolder(_ path: String, into local: URL) {
-        try? FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        } catch {
+            // A chain of folders nested without end stops here too, once the
+            // local path is too long.
+            event(.error("\(Self.describeCommand("GET", path)): \(error.localizedDescription)"))
+            return
+        }
         list(path) { [weak self] listing in
             for item in listing.items { self?.download(item, into: local) }
         }

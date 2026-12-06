@@ -97,7 +97,7 @@ struct FilesView: View {
                     session.clearSearch()
                 }
             } else {
-                let parts = path.split(separator: "/").map(String.init)
+                let parts = WiredPath.components(path)
                 Button("Files") { go(to: "/") }.buttonStyle(.link)
                 ForEach(parts.indices, id: \.self) { i in
                     Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
