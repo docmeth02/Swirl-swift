@@ -224,6 +224,8 @@ extension WiredServer {
     /// (5 seconds) and closes anyway.
     private func drop(_ client: Client) {
         clientDisconnected(client)
+        // What was sent to it in this turn of the event loop is still waiting for its flush.
+        client.channel.flush()
         client.channel.close(promise: nil)
     }
 
@@ -232,9 +234,11 @@ extension WiredServer {
     private func who(_ cmd: Command, _ c: Client) throws {
         let chatID = try id(cmd, 0)
         let chat = try memberChat(chatID, c)
-        // Join order, oldest first, so it matches how 302 joins append.
-        for member in chat.members { c.send(.userList, member.userListFields(chat: chatID)) }
-        c.send(.userListDone, [String(chatID)])
+        c.reply {
+            // Join order, oldest first, so it matches how 302 joins append.
+            for member in chat.members { c.send(.userList, member.userListFields(chat: chatID)) }
+            c.send(.userListDone, [String(chatID)])
+        }
     }
 
     private func say(_ cmd: Command, _ c: Client, action: Bool) throws {
@@ -345,8 +349,10 @@ extension WiredServer {
     // MARK: News
 
     private func newsList(_ c: Client) {
-        for post in news.posts { c.send(.news, post.fields) }
-        c.send(.newsDone, ["Done"])
+        c.reply {
+            for post in news.posts { c.send(.news, post.fields) }
+            c.send(.newsDone, ["Done"])
+        }
     }
 
     private func post(_ cmd: Command, _ c: Client) throws {
@@ -365,7 +371,7 @@ extension WiredServer {
         let files = self.files
         let privileges = c.privileges
         let viewDropBoxes = privileges.has(.viewDropboxes)
-        offload({ () -> ([FileEntry], Int64) in
+        offload(for: c, { () -> ([FileEntry], Int64) in
             // A drop box, and any path below it, is an empty folder to a client
             // that may not look into it, whether that path exists or not. The
             // free space is that of the box, which is there in either case.
@@ -377,8 +383,10 @@ extension WiredServer {
             return (entries, free)
         }) { result in
             guard case .success(let (entries, free)) = result else { c.sendError(.fileNotFound); return }
-            for e in entries { c.send(.fileListing, e.listingFields) }
-            c.send(.fileListingDone, [path, String(free)])
+            c.reply {
+                for e in entries { c.send(.fileListing, e.listingFields) }
+                c.send(.fileListingDone, [path, String(free)])
+            }
         }
     }
 
@@ -388,7 +396,7 @@ extension WiredServer {
         guard files.exists(url).exists else { throw WiredError(.fileNotFound) }
         let files = self.files
         let viewDropBoxes = c.privileges.has(.viewDropboxes)
-        offload({ () -> (FileEntry, String, String)? in
+        offload(for: c, { () -> (FileEntry, String, String)? in
             guard let e = files.entry(path: path, url: url, viewDropBoxes: viewDropBoxes) else { return nil }
             let checksum = e.type == .file ? FileStore.wiredChecksum(of: url) : ""
             return (e, checksum, files.comment(for: url))
@@ -408,11 +416,13 @@ extension WiredServer {
         }
         let files = self.files
         let includeDropBoxes = c.privileges.has(.viewDropboxes)
-        offload({ files.search(query, includeDropBoxes: includeDropBoxes) }) { result in
-            if case .success(let entries) = result {
-                for e in entries { c.send(.searchListing, e.listingFields) }
+        offload(for: c, { files.search(query, includeDropBoxes: includeDropBoxes) }) { result in
+            c.reply {
+                if case .success(let entries) = result {
+                    for e in entries { c.send(.searchListing, e.listingFields) }
+                }
+                c.send(.searchListingDone, ["Done"])
             }
-            c.send(.searchListingDone, ["Done"])
         }
     }
 
@@ -437,7 +447,7 @@ extension WiredServer {
         try hideDropBoxContents(path, from: c)
         guard files.exists(url).exists else { throw WiredError(.fileNotFound) }
         let files = self.files
-        offload({
+        offload(for: c, {
             try FileManager.default.removeItem(at: url)
             files.removeComment(for: url)
         }) { [weak self] result in
@@ -537,7 +547,7 @@ extension WiredServer {
         transfer.inDropBox = files.isInDropBox(path, includingSelf: false)
         transfers.append(transfer)
 
-        offload({ () -> Int64? in
+        offload(for: c, { () -> Int64? in
             // A partial file shorter than the checksummed first megabyte is
             // simply restarted.
             let partialSize = FileStore.size(of: partial)
@@ -660,13 +670,17 @@ extension WiredServer {
 
     private func listUsers(_ c: Client) throws {
         try require(c, .editAccounts)
-        for u in accounts.users { c.send(.userListing, [u.name]) }
-        c.send(.userListingDone, ["Done"])
+        c.reply {
+            for u in accounts.users { c.send(.userListing, [u.name]) }
+            c.send(.userListingDone, ["Done"])
+        }
     }
 
     private func listGroups(_ c: Client) throws {
         try require(c, .editAccounts)
-        for g in accounts.groups { c.send(.groupListing, [g.name]) }
-        c.send(.groupListingDone, ["Done"])
+        c.reply {
+            for g in accounts.groups { c.send(.groupListing, [g.name]) }
+            c.send(.groupListingDone, ["Done"])
+        }
     }
 }
