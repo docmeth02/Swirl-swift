@@ -26,6 +26,8 @@ final class Transfer {
     var transferred: Int64
     var startDate = Date()
     var finished = false
+    /// Whether the file was inside a drop box when the transfer was requested.
+    var inDropBox = false
 
     init(kind: Kind, client: Client, path: String, url: URL, finalURL: URL?, size: Int64, offset: Int64, speedLimit: Int) {
         self.kind = kind
