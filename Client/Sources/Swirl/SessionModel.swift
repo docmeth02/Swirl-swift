@@ -277,6 +277,55 @@ enum IconImage {
     }
 }
 
+// MARK: - Chat text font
+
+enum ChatTextFont {
+    static let nameKey = "chatFontName"
+    static let sizeKey = "chatFontSize"
+    static let defaultSize = 13.0
+    static let sizes = 9.0...36.0
+
+    /// "" means the system font.
+    static func font(name: String, size: Double) -> Font {
+        let clamped = min(max(size, sizes.lowerBound), sizes.upperBound)
+        return name.isEmpty ? .system(size: clamped) : .custom(name, size: clamped)
+    }
+
+    static var families: [String] { NSFontManager.shared.availableFontFamilies }
+}
+
+/// Applies the chat font from Settings (used for chat, private messages and news).
+struct ChatFontModifier: ViewModifier {
+    @AppStorage(ChatTextFont.nameKey) private var name = ""
+    @AppStorage(ChatTextFont.sizeKey) private var size = ChatTextFont.defaultSize
+    var scale: Double = 1
+
+    func body(content: Content) -> some View {
+        content.font(ChatTextFont.font(name: name, size: size * scale))
+    }
+}
+
+extension View {
+    func chatFont(scale: Double = 1) -> some View {
+        modifier(ChatFontModifier(scale: scale))
+    }
+}
+
+/// View > Bigger Text / Smaller Text / Actual Size.
+struct TextSizeCommands: View {
+    @AppStorage(ChatTextFont.sizeKey) private var size = ChatTextFont.defaultSize
+
+    var body: some View {
+        Button("Bigger Text") { size = min(ChatTextFont.sizes.upperBound, size.rounded() + 1) }
+            .keyboardShortcut("=", modifiers: .command)
+        Button("Smaller Text") { size = max(ChatTextFont.sizes.lowerBound, size.rounded() - 1) }
+            .keyboardShortcut("-", modifiers: .command)
+        Button("Actual Size") { size = ChatTextFont.defaultSize }
+            .keyboardShortcut("0", modifiers: .command)
+        Divider()
+    }
+}
+
 extension FileItem {
     var modifiedSort: Date { modified ?? .distantPast }
 

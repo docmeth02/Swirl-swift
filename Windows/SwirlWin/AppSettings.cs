@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -126,6 +128,44 @@ namespace Swirl.Windows
         {
             get { var v = Get("downloads"); return v.Length == 0 ? DefaultDownloads : v; }
             set { Set("downloads", value); }
+        }
+
+        // MARK: Chat text font (chat, private messages, news)
+
+        public const string DefaultChatFontName = "Segoe UI";
+        public const float DefaultChatFontSize = 10f;
+        public const float MinChatFontSize = 7f;
+        public const float MaxChatFontSize = 40f;
+
+        public static string ChatFontName
+        {
+            get { var v = Get("chatFont"); return v.Length == 0 ? DefaultChatFontName : v; }
+            set { Set("chatFont", value); }
+        }
+
+        public static float ChatFontSize
+        {
+            get
+            {
+                float v;
+                return float.TryParse(Get("chatFontSize"), NumberStyles.Float, CultureInfo.InvariantCulture, out v)
+                    ? Math.Max(MinChatFontSize, Math.Min(MaxChatFontSize, v))
+                    : DefaultChatFontSize;
+            }
+            set { Set("chatFontSize", Math.Max(MinChatFontSize, Math.Min(MaxChatFontSize, value)).ToString("0.#", CultureInfo.InvariantCulture)); }
+        }
+
+        /// <summary>Changes whenever the font does; panels compare it to know when to redraw.</summary>
+        public static string ChatFontKey => ChatFontName + "|" + ChatFontSize.ToString(CultureInfo.InvariantCulture);
+
+        /// <summary>A new Font each time; Windows substitutes a default if the family is missing.</summary>
+        public static Font ChatFont => new Font(ChatFontName, ChatFontSize);
+
+        /// <summary>Bigger/smaller text: steps of 1 pt, saved and applied everywhere.</summary>
+        public static void StepChatFontSize(int steps)
+        {
+            ChatFontSize = steps == 0 ? DefaultChatFontSize : (float)Math.Round(ChatFontSize) + steps;
+            Save();
         }
 
         public static string LastAddress

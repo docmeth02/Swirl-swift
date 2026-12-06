@@ -18,7 +18,9 @@ namespace Swirl.Windows
         private readonly Button leaveButton;
         private readonly RichTextBox transcript;
         private readonly TextBox input;
+        private readonly Panel inputHolder;
         private readonly UserList users;
+        private string fontKey;
 
         private WiredSession Session => owner.Session;
         private ChatRoom Room { get { ChatRoom r; return Session.Rooms.TryGetValue(roomId, out r) ? r : null; } }
@@ -56,10 +58,9 @@ namespace Swirl.Windows
             {
                 Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, DetectUrls = true,
                 BackColor = SystemColors.Window, HideSelection = false, ScrollBars = RichTextBoxScrollBars.Vertical,
-                Font = new Font("Segoe UI", 10f),
             };
-            input = new TextBox { Dock = DockStyle.Bottom, Font = new Font("Segoe UI", 10f) };
-            var inputHolder = new Panel { Dock = DockStyle.Bottom, Height = input.PreferredHeight + Dpi.S(12), Padding = new Padding(Dpi.S(6)) };
+            input = new TextBox { Dock = DockStyle.Bottom };
+            inputHolder = new Panel { Dock = DockStyle.Bottom, Height = input.PreferredHeight + Dpi.S(12), Padding = new Padding(Dpi.S(6)) };
             inputHolder.Controls.Add(input);
 
             var left = new Panel { Dock = DockStyle.Fill };
@@ -93,17 +94,31 @@ namespace Swirl.Windows
             Session.ChatCleared += OnCleared;
             Session.TopicChanged += OnTopic;
             Session.StatusChanged += UpdateTopic;
+            AppSettings.Changed += ApplyFont;
             Disposed += (s, e) =>
             {
                 Session.ChatLineAdded -= OnLine;
                 Session.ChatCleared -= OnCleared;
                 Session.TopicChanged -= OnTopic;
                 Session.StatusChanged -= UpdateTopic;
+                AppSettings.Changed -= ApplyFont;
             };
 
+            ApplyFont();
+            UpdateTopic();
+        }
+
+        /// <summary>Uses the chat font from Settings, redrawing the transcript when it changes.</summary>
+        private void ApplyFont()
+        {
+            if (fontKey == AppSettings.ChatFontKey) return;
+            fontKey = AppSettings.ChatFontKey;
+            transcript.Font = AppSettings.ChatFont;
+            input.Font = AppSettings.ChatFont;
+            inputHolder.Height = input.PreferredHeight + Dpi.S(12);
+            transcript.Clear();
             var room = Room;
             if (room != null) foreach (var line in room.Lines) Append(line);
-            UpdateTopic();
         }
 
         public void FocusInput()
@@ -378,7 +393,9 @@ namespace Swirl.Windows
         private readonly RichTextBox thread;
         private readonly TextBox input;
         private readonly Label offline;
+        private readonly Panel messageInputHolder;
         private bool syncing;
+        private string fontKey;
 
         private WiredSession Session => owner.Session;
         public uint? SelectedUser { get; private set; }
@@ -393,15 +410,15 @@ namespace Swirl.Windows
             leftPanel.Controls.Add(conversations);
             leftPanel.Controls.Add(closeButton);
 
-            thread = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window, Font = new Font("Segoe UI", 10f), DetectUrls = true };
-            input = new TextBox { Dock = DockStyle.Bottom, Font = new Font("Segoe UI", 10f) };
+            thread = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window, DetectUrls = true };
+            input = new TextBox { Dock = DockStyle.Bottom };
             offline = new Label { Dock = DockStyle.Bottom, ForeColor = SystemColors.GrayText, AutoSize = false, Height = Dpi.S(26), TextAlign = ContentAlignment.MiddleLeft, Visible = false };
-            var inputHolder = new Panel { Dock = DockStyle.Bottom, Height = input.PreferredHeight + Dpi.S(12), Padding = new Padding(Dpi.S(6)) };
-            inputHolder.Controls.Add(input);
+            messageInputHolder = new Panel { Dock = DockStyle.Bottom, Height = input.PreferredHeight + Dpi.S(12), Padding = new Padding(Dpi.S(6)) };
+            messageInputHolder.Controls.Add(input);
             var right = new Panel { Dock = DockStyle.Fill };
             right.Controls.Add(thread);
             right.Controls.Add(offline);
-            right.Controls.Add(inputHolder);
+            right.Controls.Add(messageInputHolder);
 
             var split = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
             split.Panel1.Controls.Add(leftPanel);
@@ -433,14 +450,27 @@ namespace Swirl.Windows
             Session.ConversationsChanged += ReloadList;
             Session.ConversationChanged += OnConversationChanged;
             Session.UsersChanged += OnUsersChanged;
+            AppSettings.Changed += ApplyFont;
             Disposed += (s, e) =>
             {
                 Session.ConversationsChanged -= ReloadList;
                 Session.ConversationChanged -= OnConversationChanged;
                 Session.UsersChanged -= OnUsersChanged;
+                AppSettings.Changed -= ApplyFont;
             };
+            ApplyFont();
             ReloadList();
             ShowConversation(null);
+        }
+
+        private void ApplyFont()
+        {
+            if (fontKey == AppSettings.ChatFontKey) return;
+            fontKey = AppSettings.ChatFontKey;
+            thread.Font = AppSettings.ChatFont;
+            input.Font = AppSettings.ChatFont;
+            messageInputHolder.Height = input.PreferredHeight + Dpi.S(12);
+            RenderThread();
         }
 
         private void DrawConversation(object sender, DrawItemEventArgs e)

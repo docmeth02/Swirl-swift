@@ -31,6 +31,9 @@ client in `../Client` does.
   and a bookmark picked while connected opens in a new window
 - File > Settings for nick, status, icon picture and downloads folder; changes
   apply to open connections immediately
+- **Chat font**: pick any installed font and size for chat, private messages
+  and news in File > Settings, or use View > Bigger Text (Ctrl++), Smaller
+  Text (Ctrl+-) and Actual Size (Ctrl+0)
 
 ## Building in Visual Studio 2019
 

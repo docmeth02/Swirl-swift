@@ -14,6 +14,9 @@ struct SwirlApp: App {
             ServerWindow(bookmarkID: bookmarkID)
         }
         .commands {
+            CommandGroup(before: .toolbar) {
+                TextSizeCommands()
+            }
             CommandMenu("Bookmarks") {
                 BookmarksMenu()
             }

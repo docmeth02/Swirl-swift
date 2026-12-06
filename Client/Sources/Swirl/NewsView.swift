@@ -22,6 +22,7 @@ struct NewsView: View {
                             .foregroundColor(.secondary)
                     }
                     Text(Format.linkified(post.text))
+                        .chatFont()
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -64,7 +65,7 @@ struct NewsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Post News").font(.headline)
                 TextEditor(text: $draft)
-                    .font(.body)
+                    .chatFont()
                     .frame(minWidth: 420, minHeight: 180)
                     .border(Color.secondary.opacity(0.3))
                 HStack {

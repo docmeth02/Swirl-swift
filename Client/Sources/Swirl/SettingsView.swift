@@ -9,6 +9,9 @@ struct SettingsView: View {
     @AppStorage(Preferences.statusKey) private var status = ""
     @AppStorage(Preferences.iconKey) private var icon = Data()
     @AppStorage(Preferences.downloadsKey) private var downloadsPath = ""
+    @AppStorage(ChatTextFont.nameKey) private var fontName = ""
+    @AppStorage(ChatTextFont.sizeKey) private var fontSize = ChatTextFont.defaultSize
+    @State private var families: [String] = []
 
     var body: some View {
         Form {
@@ -32,6 +35,41 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
             }
 
+            Section {
+                Picker("Font", selection: $fontName) {
+                    Text("System").tag("")
+                    Divider()
+                    ForEach(families, id: \.self) { family in
+                        Text(family).tag(family)
+                    }
+                }
+                LabeledContent("Size") {
+                    HStack {
+                        Slider(value: $fontSize, in: ChatTextFont.sizes, step: 1)
+                            .frame(width: 180)
+                        Stepper("\(Int(fontSize)) pt", value: $fontSize, in: ChatTextFont.sizes, step: 1)
+                            .monospacedDigit()
+                    }
+                }
+                // One line at a fixed height, so a bigger size never pushes rows down.
+                Text("The quick brown fox jumps over the lazy dog.")
+                    .chatFont()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52, alignment: .leading)
+                    .clipped()
+                Button("Reset to Default") {
+                    fontName = ""
+                    fontSize = ChatTextFont.defaultSize
+                }
+            } header: {
+                Text("Chat Text")
+            } footer: {
+                Text("Used for chat, private messages and news. ⌘= and ⌘- change the size too.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             Section("Transfers") {
                 LabeledContent("Download to") {
                     HStack {
@@ -45,7 +83,14 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 480)
+        // Settings windows don't grow with their content, so give the form room
+        // for everything; it scrolls if it ever needs more.
+        .frame(width: 520, height: 620)
+        .onAppear {
+            if families.isEmpty { families = ChatTextFont.families }
+            // A saved font that's since been uninstalled falls back to the system font.
+            if !fontName.isEmpty && !families.contains(fontName) { fontName = "" }
+        }
         .padding(.vertical, 8)
     }
 

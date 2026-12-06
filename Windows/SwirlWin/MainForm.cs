@@ -52,8 +52,15 @@ namespace Swirl.Windows
             fileMenu.DropDownItems.Add(new ToolStripMenuItem("&Close Window", null, (s, e) => Close(), Keys.Control | Keys.W));
             var helpMenu = new ToolStripMenuItem("&Help");
             helpMenu.DropDownItems.Add(new ToolStripMenuItem("&About Swirl", null, (s, e) => ShowAbout()));
+            var viewMenu = new ToolStripMenuItem("&View");
+            viewMenu.DropDownItems.Add(new ToolStripMenuItem("&Bigger Text", null, (s, e) => AppSettings.StepChatFontSize(1), Keys.Control | Keys.Oemplus) { ShortcutKeyDisplayString = "Ctrl++" });
+            viewMenu.DropDownItems.Add(new ToolStripMenuItem("&Smaller Text", null, (s, e) => AppSettings.StepChatFontSize(-1), Keys.Control | Keys.OemMinus) { ShortcutKeyDisplayString = "Ctrl+-" });
+            viewMenu.DropDownItems.Add(new ToolStripMenuItem("&Actual Size", null, (s, e) => AppSettings.StepChatFontSize(0), Keys.Control | Keys.D0) { ShortcutKeyDisplayString = "Ctrl+0" });
+            viewMenu.DropDownItems.Add(new ToolStripSeparator());
+            viewMenu.DropDownItems.Add(new ToolStripMenuItem("Chat &Font…", null, (s, e) => ShowSettings()));
             bookmarksMenu = new ToolStripMenuItem("&Bookmarks");
             menu.Items.Add(fileMenu);
+            menu.Items.Add(viewMenu);
             menu.Items.Add(bookmarksMenu);
             menu.Items.Add(helpMenu);
             MainMenuStrip = menu;

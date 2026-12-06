@@ -25,8 +25,10 @@ Wired 1.x servers.
   you're on. Passwords go in your Keychain.
 - Multiple servers at once: each window is its own connection (⌘N); a bookmark
   picked while connected opens in a new window
-- Settings (⌘,) for nick, status, icon image and downloads folder; changes apply
-  to open connections immediately
+- Settings (⌘,) for nick, status, icon image, downloads folder and the chat
+  font; changes apply to open connections immediately
+- **Chat font**: pick the font and size for chat, private messages and news in
+  Settings, or use View > Bigger Text (⌘=), Smaller Text (⌘-) and Actual Size (⌘0)
 
 ## Build and run
 
