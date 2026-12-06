@@ -876,8 +876,11 @@ public final class WiredSession {
         let error = ConnectionError(text)
         switch command?.name {
         case "GET", "PUT":
+            // Only a transfer that is still waiting for its answer: one that
+            // has its 400 can't be the one refused, and the same file may be
+            // on its way a second time.
             if let key = command?.key,
-               let i = transfers.firstIndex(where: { $0.remotePath == key && ($0.state == .preparing || $0.state == .connecting) }) {
+               let i = transfers.firstIndex(where: { $0.remotePath == key && $0.state == .preparing }) {
                 transfers[i].state = .failed(text)
                 runtime[transfers[i].id] = nil
                 return
