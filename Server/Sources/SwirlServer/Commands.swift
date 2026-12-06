@@ -12,8 +12,8 @@ extension WiredServer {
     private static let knownCommands: Set<String> = [
         "BAN", "BANNER", "BROADCAST", "CLEARNEWS", "CLIENT", "COMMENT", "CREATEUSER", "CREATEGROUP",
         "DECLINE", "DELETE", "DELETEUSER", "DELETEGROUP", "EDITUSER", "EDITGROUP", "FOLDER", "GET",
-        "GROUPS", "HELLO", "ICON", "INFO", "INVITE", "JOIN", "KICK", "LEAVE", "LIST", "ME", "MOVE",
-        "MSG", "NEWS", "NICK", "PASS", "PING", "POST", "PRIVCHAT", "PRIVILEGES", "PUT", "READUSER",
+        "GROUPS", "HELLO", "ICON", "INFO", "INVITE", "JOIN", "KICK", "LEAVE", "LIST", "LISTRECURSIVE",
+        "ME", "MOVE", "MSG", "NEWS", "NICK", "PASS", "PING", "POST", "PRIVCHAT", "PRIVILEGES", "PUT", "READUSER",
         "READGROUP", "SAY", "SEARCH", "STAT", "STATUS", "TOPIC", "TRANSFER", "TYPE", "USER", "USERS", "WHO",
     ]
 
@@ -75,7 +75,8 @@ extension WiredServer {
         case "CLEARNEWS": try require(c, .clearNews); news.clear()
 
         // Files
-        case "LIST": try list(cmd, c)
+        case "LIST": try list(cmd, c, recursive: false)
+        case "LISTRECURSIVE": try list(cmd, c, recursive: true)
         case "STAT": try stat(cmd, c)
         case "SEARCH": search(cmd, c)
         case "FOLDER": try folder(cmd, c)
@@ -339,19 +340,35 @@ extension WiredServer {
 
     // MARK: Files
 
-    private func list(_ cmd: Command, _ c: Client) throws {
+    /// LIST, and LISTRECURSIVE, which is not in RFC 2. The original server has
+    /// it since 1.3, and its clients send it for folder transfers whatever
+    /// version the server announces. Its reply is that of LIST, with
+    /// everything below the folder in it.
+    private func list(_ cmd: Command, _ c: Client, recursive: Bool) throws {
         let (path, url) = try files.resolve(cmd[0])
         guard files.exists(url).isDirectory else { throw WiredError(.fileNotFound) }
         let files = self.files
         let privileges = c.privileges
-        offload({ () -> ([FileEntry], Int64) in
-            let hidden = !privileges.has(.viewDropboxes) && files.isInDropBox(path, includingSelf: true)
-            let entries = hidden ? [] : files.list(path: path)
+        // The reply can be long, so its messages are put together off the
+        // event loop too, and go out as one write.
+        offload({ () -> (ByteBuffer, Int64) in
+            let seesDropBoxes = privileges.has(.viewDropboxes)
+            var entries: [FileEntry] = []
+            if seesDropBoxes || !files.isInDropBox(path, includingSelf: true) {
+                entries = recursive ? files.listRecursive(path: path, includeDropBoxes: seesDropBoxes) : files.list(path: path)
+            }
+            let allocator = ByteBufferAllocator()
+            var listing = allocator.buffer(capacity: entries.count * 128)
+            for e in entries {
+                var message = Encode.message(.fileListing, e.listingFields, allocator: allocator)
+                listing.writeBuffer(&message)
+            }
             let free = files.canUpload(into: path, privileges: privileges) ? files.freeSpace(at: url) : 0
-            return (entries, free)
+            return (listing, free)
         }) { result in
-            guard case .success(let (entries, free)) = result else { c.sendError(.fileNotFound); return }
-            for e in entries { c.send(.fileListing, e.listingFields) }
+            guard case .success(let (listing, free)) = result else { c.sendError(.fileNotFound); return }
+            guard c.channel.isActive else { return }
+            c.channel.write(listing, promise: nil)
             c.send(.fileListingDone, [path, String(free)])
         }
     }
@@ -401,6 +418,14 @@ extension WiredServer {
         }
         guard !files.exists(url).exists else { throw WiredError(.fileExists) }
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        // A folder made in an uploads folder or a drop box is one too. The
+        // original server does this, and goes by a folder's own type alone
+        // where this one also looks at the folders above. The folder is
+        // there either way, so not being able to note its type is no error.
+        let type = files.folderType(of: files.url(for: parent))
+        if type != .directory {
+            do { try files.setFolderType(type, of: url) } catch { Log.info("Could not set the type of \(path): \(error)") }
+        }
     }
 
     private func delete(_ cmd: Command, _ c: Client) throws {

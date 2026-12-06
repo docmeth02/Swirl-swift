@@ -99,10 +99,18 @@ somewhere else (launchd needs full paths and doesn't expand `~`).
   NIOSSL doesn't expose the negotiated cipher; `cipher-bits` is 0.
 - Folder downloads (`GET` on a folder) return 520. Wired clients walk folders
   themselves and request each file.
+- `LISTRECURSIVE`, which the original server's clients send for folder
+  transfers, is answered although RFC 2 doesn't have it: the reply is that of
+  `LIST` with everything below the folder, down to 20 levels as on the
+  original.
+- A folder created in an uploads folder or a drop box gets that type too, as
+  on the original server.
 
 ## Tests
 
-`Tests/integration_test.py` drives a running server over TLS through 82 checks
+`swift test` runs the unit tests, which need no server.
+
+`Tests/integration_test.py` drives a running server over TLS through checks
 covering every command. Run it against a fresh server root with
 `"totalDownloads": 1` in `swirl.json`:
 
