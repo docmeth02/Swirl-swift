@@ -486,6 +486,7 @@ namespace Swirl.Core
                 case 410:
                     {
                         var item = FileItem.From(m);
+                        if (item == null) break;
                         var parent = WiredPath.Parent(item.Path);
                         List<FileItem> list;
                         if (!pendingListings.TryGetValue(parent, out list)) pendingListings[parent] = list = new List<FileItem>();
@@ -493,7 +494,12 @@ namespace Swirl.Core
                         break;
                     }
                 case 411: OnListingDone(m); break;
-                case 420: pendingSearch.Add(FileItem.From(m)); break;
+                case 420:
+                    {
+                        var item = FileItem.From(m);
+                        if (item != null) pendingSearch.Add(item);
+                        break;
+                    }
                 case 421:
                     SearchResults = pendingSearch;
                     pendingSearch = new List<FileItem>();
@@ -858,8 +864,10 @@ namespace Swirl.Core
                 case "GET":
                 case "PUT":
                     {
-                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key &&
-                            (x.State == TransferState.Preparing || x.State == TransferState.Connecting));
+                        // Only a transfer that is still waiting for its answer: one
+                        // that has its 400 can't be the one refused.
+                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key && x.State == TransferState.Preparing &&
+                            x.Kind == (command == "GET" ? TransferKind.Download : TransferKind.Upload));
                         if (t != null)
                         {
                             t.State = TransferState.Failed;
@@ -1099,7 +1107,8 @@ namespace Swirl.Core
                 if (!listCallbacks.TryGetValue(path, out list)) listCallbacks[path] = list = new List<Action<DirectoryListing>>();
                 list.Add(completion);
             }
-            pendingListings[path] = new List<FileItem>();
+            // What has arrived for an earlier LIST of this path stays: its 411
+            // is still to come, and answers everyone who is waiting.
             DirectoryListing listing;
             if (Listings.TryGetValue(path, out listing)) listing.Loading = true;
             else Listings[path] = new DirectoryListing();
@@ -1228,7 +1237,17 @@ namespace Swirl.Core
 
         private void DownloadFolder(string path, string local)
         {
-            Directory.CreateDirectory(local);
+            try
+            {
+                Directory.CreateDirectory(local);
+            }
+            catch (Exception e)
+            {
+                // A chain of folders nested without end stops here too, once
+                // the local path is too long.
+                Notify(new SessionNotification { Kind = NotificationKind.Error, Text = DescribeCommand("GET", path) + ": " + e.Message });
+                return;
+            }
             List(path, listing => { foreach (var item in listing.Items) Download(item, local); });
         }
 
@@ -1357,12 +1376,26 @@ namespace Swirl.Core
             if (t == null) return;
             long offset = m.Long(1);
             var key = m[2];
+            Runtime rt;
+            if (!runtime.TryGetValue(t.Id, out rt)) runtime[t.Id] = rt = new Runtime();
+            // The server picks the offset, but only within what is known to be
+            // good: for a download, the part of the partial file that was asked
+            // to be kept; for an upload, the file itself.
+            long limit = t.Kind == TransferKind.Download
+                ? Math.Min(t.Offset, rt.PartialPath != null ? Wired.FileSize(rt.PartialPath) : 0)
+                : t.Size;
+            if (offset < 0 || offset > limit)
+            {
+                t.State = TransferState.Failed;
+                t.Error = "The server wants to continue at byte " + offset + ", which can't be right.";
+                runtime.Remove(t.Id);
+                TransferChanged?.Invoke(t);
+                return;
+            }
             t.State = TransferState.Connecting;
             t.Offset = offset;
             t.Transferred = offset;
 
-            Runtime rt;
-            if (!runtime.TryGetValue(t.Id, out rt)) runtime[t.Id] = rt = new Runtime();
             var connection = new DataConnection();
             rt.Connection = connection;
             rt.Start = DateTime.UtcNow;
@@ -1376,9 +1409,11 @@ namespace Swirl.Core
                     System.Threading.Tasks.Task.Delay(200).ContinueWith(_ => post(() => FlushProgress(t, rt)));
             };
 
+            // Not as a subtraction first: a download's size comes from the server's listing.
+            long remaining = t.Size > offset ? t.Size - offset : 0;
             var task = t.Kind == TransferKind.Download
-                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, Math.Max(0, t.Size - offset), progress)
-                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, Math.Max(0, t.Size - offset), progress);
+                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, remaining, progress)
+                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, remaining, progress);
             task.ContinueWith(done => post(() =>
             {
                 FlushProgress(t, rt);
