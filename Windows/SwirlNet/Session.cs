@@ -110,12 +110,34 @@ namespace Swirl.Core
         private sealed class Runtime
         {
             public string PartialPath;
+            /// <summary>
+            /// The local files a download keeps to itself, as <see cref="DownloadNames.Claim"/>
+            /// gave them. They are given back where the runtime is dropped.
+            /// </summary>
+            public string[] Names;
+            /// <summary>
+            /// The transfer's place among the GETs and PUTs sent, once its own
+            /// is out. Until then (0) no answer from the server can be meant for it.
+            /// </summary>
+            public int Asked;
             public DataConnection Connection;
             public DateTime Start = DateTime.UtcNow;
             public long Pending;
             public int Scheduled;
         }
         private readonly Dictionary<Guid, Runtime> runtime = new Dictionary<Guid, Runtime>();
+        private int transfersAsked;
+
+        /// <summary>Forgets a transfer's runtime state and gives its local names back.</summary>
+        private Runtime DropRuntime(Guid id)
+        {
+            Runtime rt;
+            if (!runtime.TryGetValue(id, out rt)) return null;
+            runtime.Remove(id);
+            DownloadNames.Release(rt.Names);
+            rt.Names = null;
+            return rt;
+        }
 
         // MARK: Keepalive and reconnecting
 
@@ -399,7 +421,12 @@ namespace Swirl.Core
 
         private void ResetState(bool keepPublicChat = false)
         {
-            foreach (var pair in runtime) pair.Value.Connection?.Cancel();
+            foreach (var pair in runtime)
+            {
+                pair.Value.Connection?.Cancel();
+                DownloadNames.Release(pair.Value.Names);
+                pair.Value.Names = null;
+            }
             runtime.Clear();
             foreach (var t in Transfers.Where(t => t.IsActive))
             {
@@ -1001,13 +1028,12 @@ namespace Swirl.Core
                     {
                         // Only a transfer that is still waiting for its answer: one
                         // that has its 400 can't be the one refused.
-                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key && x.State == TransferState.Preparing &&
-                            x.Kind == (command == "GET" ? TransferKind.Download : TransferKind.Upload));
+                        var t = WaitingTransfer(key, command == "GET" ? TransferKind.Download : TransferKind.Upload, queued: false);
                         if (t != null)
                         {
                             t.State = TransferState.Failed;
                             t.Error = text;
-                            runtime.Remove(t.Id);
+                            DropRuntime(t.Id);
                             TransferChanged?.Invoke(t);
                             return;
                         }
@@ -1419,15 +1445,20 @@ namespace Swirl.Core
             var basePath = Path.Combine(folder, SafeName(WiredPath.Name(path)));
             var destination = basePath;
             var partial = basePath + Wired.PartialSuffix;
-            if (!File.Exists(partial))
+            // A partial file that is lying there is picked up to be resumed,
+            // unless a download under way is writing it. Otherwise the download
+            // gets a name that neither exists nor is spoken for.
+            string[] names = File.Exists(partial) ? DownloadNames.Claim(destination, partial) : null;
+            for (int n = 1; names == null; n++)
             {
-                destination = UniquePath(basePath);
+                destination = n == 1 ? basePath : Numbered(basePath, n);
                 partial = destination + Wired.PartialSuffix;
+                if (!File.Exists(destination) && !Directory.Exists(destination)) names = DownloadNames.Claim(destination, partial);
             }
 
             var item = new TransferItem { Kind = TransferKind.Download, RemotePath = path, LocalPath = destination, Size = size };
             Transfers.Add(item);
-            runtime[item.Id] = new Runtime { PartialPath = partial };
+            runtime[item.Id] = new Runtime { PartialPath = partial, Names = names };
             TransfersChanged?.Invoke();
 
             long partialSize = Wired.FileSize(partial);
@@ -1453,8 +1484,15 @@ namespace Swirl.Core
             if (item.State != TransferState.Preparing) return;
             item.Offset = offset;
             item.Transferred = offset;
+            MarkAsked(item);
             Send("GET", item.RemotePath, item.RemotePath, offset.ToString());
             TransferChanged?.Invoke(item);
+        }
+
+        private void MarkAsked(TransferItem item)
+        {
+            Runtime rt;
+            if (runtime.TryGetValue(item.Id, out rt)) rt.Asked = ++transfersAsked;
         }
 
         /// <summary>Uploads a file or a whole folder into the remote folder <paramref name="directory"/>.</summary>
@@ -1486,6 +1524,7 @@ namespace Swirl.Core
                 post(() =>
                 {
                     if (item.State != TransferState.Preparing) return;
+                    MarkAsked(item);
                     Send("PUT", remote, remote, item.Size.ToString(), checksum);
                 });
             });
@@ -1495,12 +1534,7 @@ namespace Swirl.Core
         {
             if (!item.IsActive) return;
             item.State = TransferState.Cancelled;
-            Runtime rt;
-            if (runtime.TryGetValue(item.Id, out rt))
-            {
-                runtime.Remove(item.Id);
-                rt.Connection?.Cancel();
-            }
+            DropRuntime(item.Id)?.Connection?.Cancel();
             TransferChanged?.Invoke(item);
         }
 
@@ -1517,10 +1551,29 @@ namespace Swirl.Core
             TransfersChanged?.Invoke();
         }
 
-        private TransferItem WaitingTransfer(string path)
+        /// <summary>
+        /// The transfer of <paramref name="path"/> an answer from the server is
+        /// for: of those whose GET or PUT is out and has no 400 yet, the one
+        /// that asked first. The server names only the path, and answers in
+        /// the order it was asked.
+        /// </summary>
+        private TransferItem WaitingTransfer(string path, TransferKind? kind = null, bool queued = true)
         {
-            return Transfers.FirstOrDefault(t => t.RemotePath == path &&
-                (t.State == TransferState.Preparing || t.State == TransferState.Queued));
+            TransferItem first = null;
+            int firstAsked = 0;
+            foreach (var t in Transfers)
+            {
+                if (t.RemotePath != path || (kind.HasValue && t.Kind != kind.Value)) continue;
+                if (t.State != TransferState.Preparing && !(queued && t.State == TransferState.Queued)) continue;
+                Runtime rt;
+                if (!runtime.TryGetValue(t.Id, out rt) || rt.Asked == 0) continue;
+                if (first == null || rt.Asked < firstAsked)
+                {
+                    first = t;
+                    firstAsked = rt.Asked;
+                }
+            }
+            return first;
         }
 
         private void OnTransferQueued(WiredMessage m)
@@ -1550,7 +1603,7 @@ namespace Swirl.Core
             {
                 t.State = TransferState.Failed;
                 t.Error = "The server wants to continue at byte " + offset + ", which can't be right.";
-                runtime.Remove(t.Id);
+                DropRuntime(t.Id);
                 TransferChanged?.Invoke(t);
                 return;
             }
@@ -1561,7 +1614,7 @@ namespace Swirl.Core
             {
                 t.State = TransferState.Failed;
                 t.Error = "There is no transfer port to connect to.";
-                runtime.Remove(t.Id);
+                DropRuntime(t.Id);
                 TransferChanged?.Invoke(t);
                 return;
             }
@@ -1610,7 +1663,7 @@ namespace Swirl.Core
         {
             Runtime current;
             if (!runtime.TryGetValue(t.Id, out current) || current != rt) return; // cancelled meanwhile
-            runtime.Remove(t.Id);
+            DropRuntime(t.Id);
             if (!t.IsActive) return;
             if (error != null)
             {
@@ -1642,16 +1695,66 @@ namespace Swirl.Core
             TransferChanged?.Invoke(t);
         }
 
+        /// <summary>"name 2.ext", "name 3.ext" … next to <paramref name="path"/>.</summary>
+        private static string Numbered(string path, int n)
+        {
+            var dir = Path.GetDirectoryName(path) ?? "";
+            return Path.Combine(dir, Path.GetFileNameWithoutExtension(path) + " " + n + Path.GetExtension(path));
+        }
+
         public static string UniquePath(string path)
         {
             if (!File.Exists(path) && !Directory.Exists(path)) return path;
-            var dir = Path.GetDirectoryName(path) ?? "";
-            var ext = Path.GetExtension(path);
-            var stem = Path.GetFileNameWithoutExtension(path);
             for (int n = 2; ; n++)
             {
-                var candidate = Path.Combine(dir, stem + " " + n + ext);
+                var candidate = Numbered(path, n);
                 if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The local files that downloads under way are going to write, for every
+    /// session in the process: each window has its own session, and they share
+    /// the downloads folder. A download that hasn't started has written nothing
+    /// yet, so these names can't be found by looking at the disk.
+    /// </summary>
+    internal static class DownloadNames
+    {
+        private static readonly HashSet<string> taken = new HashSet<string>();
+
+        /// <summary>Two spellings that name one file on a volume that ignores case share a key.</summary>
+        private static string Key(string path)
+        {
+            try { path = Path.GetFullPath(path); }
+            catch (Exception) { }   // a path the system won't take is its own key
+            return path.ToUpperInvariant();
+        }
+
+        /// <summary>
+        /// Takes all of <paramref name="paths"/> and returns what to give back to
+        /// <see cref="Release"/>, or takes none and returns null if one of them is taken.
+        /// </summary>
+        public static string[] Claim(params string[] paths)
+        {
+            var keys = paths.Select(path => Key(path)).ToArray();
+            lock (taken)
+            {
+                foreach (var key in keys)
+                {
+                    if (taken.Contains(key)) return null;
+                }
+                foreach (var key in keys) taken.Add(key);
+            }
+            return keys;
+        }
+
+        public static void Release(string[] keys)
+        {
+            if (keys == null) return;
+            lock (taken)
+            {
+                foreach (var key in keys) taken.Remove(key);
             }
         }
     }
