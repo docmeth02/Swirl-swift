@@ -486,6 +486,7 @@ namespace Swirl.Core
                 case 410:
                     {
                         var item = FileItem.From(m);
+                        if (item == null) break;
                         var parent = WiredPath.Parent(item.Path);
                         List<FileItem> list;
                         if (!pendingListings.TryGetValue(parent, out list)) pendingListings[parent] = list = new List<FileItem>();
@@ -493,7 +494,12 @@ namespace Swirl.Core
                         break;
                     }
                 case 411: OnListingDone(m); break;
-                case 420: pendingSearch.Add(FileItem.From(m)); break;
+                case 420:
+                    {
+                        var item = FileItem.From(m);
+                        if (item != null) pendingSearch.Add(item);
+                        break;
+                    }
                 case 421:
                     SearchResults = pendingSearch;
                     pendingSearch = new List<FileItem>();
@@ -1212,7 +1218,17 @@ namespace Swirl.Core
 
         private void DownloadFolder(string path, string local)
         {
-            Directory.CreateDirectory(local);
+            try
+            {
+                Directory.CreateDirectory(local);
+            }
+            catch (Exception e)
+            {
+                // A chain of folders nested without end stops here too, once
+                // the local path is too long.
+                Notify(new SessionNotification { Kind = NotificationKind.Error, Text = DescribeCommand("GET", path) + ": " + e.Message });
+                return;
+            }
             List(path, listing => { foreach (var item in listing.Items) Download(item, local); });
         }
 
