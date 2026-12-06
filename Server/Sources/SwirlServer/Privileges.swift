@@ -83,10 +83,17 @@ public struct Privileges: Equatable {
         return p
     }()
 
-    /// True if every boolean privilege granted in `other` is also held by `self`.
+    /// True if `other` grants nothing beyond `self`: every boolean privilege in
+    /// `other` is held by `self`, and no speed or transfer limit in `other` is
+    /// looser than the one in `self` (0 means unlimited).
     func covers(_ other: Privileges) -> Bool {
-        for key in Key.allCases where !key.isNumeric {
-            if other.has(key) && !has(key) { return false }
+        for key in Key.allCases {
+            if key.isNumeric {
+                let mine = self[key], theirs = other[key]
+                if mine != 0 && (theirs == 0 || theirs > mine) { return false }
+            } else if other.has(key) && !has(key) {
+                return false
+            }
         }
         return true
     }

@@ -406,6 +406,32 @@ check(g is not None and g[0] == "friends" and len(g) == 24, "READGROUP returns g
 admin.send("DELETEUSER", "nobody")
 check(admin.expect(513) is not None, "DELETEUSER unknown gives 513")
 
+print("Elevation")
+mod_privileges = [0] * 23
+mod_privileges[11:14] = [1, 1, 1]               # create-, edit- and delete-accounts
+mod_privileges[18] = 1000                       # download-speed
+admin.send("CREATEUSER", "mod", sha1("pw"), "", *mod_privileges)
+mod = Conn("mod", "pw", nick="Mod")
+mod.send("EDITUSER", "mod", sha1("pw"), "friends", *mod_privileges)
+check(mod.expect(516) is not None, "without elevate-privileges, joining a group with more privileges gives 516")
+mod.send("CREATEUSER", "mole", "", "friends", *mod_privileges)
+check(mod.expect(516) is not None, "without elevate-privileges, creating an account in such a group gives 516")
+unlimited = list(mod_privileges)
+unlimited[18] = 0
+mod.send("CREATEUSER", "fast", "", "", *unlimited)
+check(mod.expect(516) is not None, "without elevate-privileges, granting a looser speed limit gives 516")
+mod.send("CREATEUSER", "peer", "", "", *mod_privileges)
+mod.send("READUSER", "peer")
+check(mod.expect(600) is not None, "without elevate-privileges, granting what the editor holds works")
+mod.send("READUSER", "admin")
+check(mod.expect(516) is not None, "without elevate-privileges, reading an account with more privileges gives 516")
+admin.send("CREATEGROUP", "parked", *mod_privileges)
+admin.send("EDITUSER", "alice", sha1("pw"), "parked", *([1] * 18 + [0] * 5))
+mod.send("DELETEGROUP", "parked")
+check(mod.expect(516) is not None, "without elevate-privileges, deleting a group whose members would gain privileges gives 516")
+admin.send("EDITUSER", "alice", sha1("pw"), "friends", *([0] * 23))
+mod.close()
+
 print("Kick / ban")
 admin.drain(); guest.drain(); alice.drain()
 guest.send("KICK", alice.id, "go")

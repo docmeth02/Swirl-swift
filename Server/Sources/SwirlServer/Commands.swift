@@ -520,23 +520,32 @@ extension WiredServer {
 
     // MARK: Accounts
 
-    /// Without "elevate-privileges", an admin can't hand out privileges they don't have.
-    private func checkElevation(_ c: Client, _ privileges: Privileges) throws {
-        if !c.privileges.has(.elevatePrivileges) && !c.privileges.covers(privileges) {
+    /// Without "elevate-privileges", an account editor can't hand out more than
+    /// they hold. `granted` is every privilege set the command puts into effect
+    /// or stores: for a user that includes the group's, which are the ones that
+    /// apply to a member (RFC 2 §5).
+    private func checkElevation(_ c: Client, _ granted: [Privileges]) throws {
+        guard c.privileges.has(.elevatePrivileges) || granted.allSatisfy(c.privileges.covers) else {
             throw WiredError(.permissionDenied)
         }
+    }
+
+    /// The group a user account command names: nil for none, 513 if it doesn't exist.
+    private func namedGroup(_ name: String) throws -> GroupAccount? {
+        guard !name.isEmpty else { return nil }
+        guard let group = accounts.group(name) else { throw WiredError(.accountNotFound) }
+        return group
     }
 
     private func createUser(_ cmd: Command, _ c: Client) throws {
         try require(c, .createAccounts)
         let name = cmd[0]
         guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
-        let group = cmd[2]
-        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let group = try namedGroup(cmd[2])
         let privileges = Privileges(fields: cmd.fields.dropFirst(3))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges] + (group.map { [$0.privileges] } ?? []))
         try accounts.createUser(UserAccount(name: name, password: AccountStore.normalizePassword(cmd[1]),
-                                            group: group, privileges: privileges))
+                                            group: group?.name ?? "", privileges: privileges))
         Log.info("\(c.nick) created user account \"\(name)\"")
     }
 
@@ -545,7 +554,7 @@ extension WiredServer {
         let name = cmd[0]
         guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
         let privileges = Privileges(fields: cmd.fields.dropFirst(1))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges])
         try accounts.createGroup(GroupAccount(name: name, privileges: privileges))
         Log.info("\(c.nick) created group account \"\(name)\"")
     }
@@ -554,12 +563,11 @@ extension WiredServer {
         try require(c, .editAccounts)
         let name = cmd[0]
         guard let existing = accounts.user(name) else { throw WiredError(.accountNotFound) }
-        let group = cmd[2]
-        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let group = try namedGroup(cmd[2])
         let privileges = Privileges(fields: cmd.fields.dropFirst(3))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges] + (group.map { [$0.privileges] } ?? []))
         let password = cmd[1] == existing.password ? existing.password : AccountStore.normalizePassword(cmd[1])
-        try accounts.editUser(UserAccount(name: name, password: password, group: group, privileges: privileges))
+        try accounts.editUser(UserAccount(name: name, password: password, group: group?.name ?? "", privileges: privileges))
         refreshPrivileges { $0.name == name }
     }
 
@@ -568,7 +576,7 @@ extension WiredServer {
         let name = cmd[0]
         guard accounts.group(name) != nil else { throw WiredError(.accountNotFound) }
         let privileges = Privileges(fields: cmd.fields.dropFirst(1))
-        try checkElevation(c, privileges)
+        try checkElevation(c, [privileges])
         try accounts.editGroup(GroupAccount(name: name, privileges: privileges))
         refreshPrivileges { $0.group == name }
     }
@@ -582,15 +590,21 @@ extension WiredServer {
     private func deleteGroup(_ cmd: Command, _ c: Client) throws {
         try require(c, .deleteAccounts)
         let name = cmd[0]
-        let members = Set(accounts.users.filter { $0.group == name }.map(\.name))
+        // Members fall back to the privileges stored in their own accounts.
+        let members = accounts.users.filter { $0.group == name }
+        try checkElevation(c, members.map(\.privileges))
         try accounts.deleteGroup(name)
-        refreshPrivileges { members.contains($0.name) }
+        let memberNames = Set(members.map(\.name))
+        refreshPrivileges { memberNames.contains($0.name) }
         Log.info("\(c.nick) deleted group account \"\(name)\"")
     }
 
     private func readUser(_ cmd: Command, _ c: Client) throws {
         try require(c, .editAccounts)
         guard let u = accounts.user(cmd[0]) else { throw WiredError(.accountNotFound) }
+        // The 600 carries the password checksum, which is all a client needs to
+        // log in as that account, so it falls under the same rule as granting.
+        try checkElevation(c, [u.privileges, accounts.effectivePrivileges(for: u)])
         c.send(.userSpecification, [u.name, u.password, u.group] + u.privileges.fields)
     }
 
