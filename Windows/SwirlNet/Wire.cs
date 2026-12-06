@@ -183,8 +183,8 @@ namespace Swirl.Core
         /// at least one component, it contains no NUL, and no component is
         /// "." or "..". Names from listings end up in local paths when
         /// downloading, so anything else is refused. Windows drops dots and
-        /// spaces from the end of a name, which would turn ".. " into "..",
-        /// so a component of nothing but dots and spaces is refused as well.
+        /// spaces from the end of a name, so a component of nothing but dots
+        /// and spaces would not name what it says and is refused as well.
         /// </summary>
         public static bool IsItemPath(string path)
         {

@@ -850,7 +850,8 @@ namespace Swirl.Core
                     {
                         // Only a transfer that is still waiting for its answer: one
                         // that has its 400 can't be the one refused.
-                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key && x.State == TransferState.Preparing);
+                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key && x.State == TransferState.Preparing &&
+                            x.Kind == (command == "GET" ? TransferKind.Download : TransferKind.Upload));
                         if (t != null)
                         {
                             t.State = TransferState.Failed;

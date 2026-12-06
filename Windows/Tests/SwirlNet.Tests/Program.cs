@@ -180,6 +180,11 @@ namespace Swirl.Tests
             Check(!WiredPath.IsItemPath("/a/.. "), "a name of dots and spaces is refused");
             Check(!WiredPath.IsItemPath("/a/b\0c"), "a path with a NUL is refused");
             Check(WiredPath.IsItemPath("/a/..b"), "a name that only starts with dots is fine");
+            Check(WiredPath.IsItemPath("/a/b."), "and so is one that ends with a dot");
+            Check(!WiredPath.IsItemPath(""), "an empty path is refused");
+            Check(!WiredPath.IsItemPath("//"), "a path of slashes only is refused");
+            Check(!WiredPath.IsItemPath("/a/..."), "a name of three dots is refused");
+            Check(!WiredPath.IsItemPath("/a/ "), "a name of one space is refused");
         }
 
         static void Login()
