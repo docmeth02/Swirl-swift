@@ -102,7 +102,9 @@ somewhere else (launchd needs full paths and doesn't expand `~`).
 
 ## Tests
 
-`Tests/integration_test.py` drives a running server over TLS through 82 checks
+`swift test` runs the unit tests, which need no server.
+
+`Tests/integration_test.py` drives a running server over TLS through checks
 covering every command. Run it against a fresh server root with
 `"totalDownloads": 1` in `swirl.json`:
 
