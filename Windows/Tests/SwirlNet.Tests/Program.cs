@@ -124,6 +124,7 @@ namespace Swirl.Tests
             try
             {
                 Run("Address parsing", AddressParsing);
+                Run("News order", NewsOrder);
                 Run("Login", Login);
                 Run("Chat", Chat);
                 Run("Private chat", PrivateChat);
@@ -168,6 +169,22 @@ namespace Swirl.Tests
             Check(WiredSession.ParseAddress("example.com:2010").Equals(Tuple.Create("example.com", 2010)), "host:port");
             Check(WiredSession.ParseAddress("wired://example.com:2010/").Equals(Tuple.Create("example.com", 2010)), "wired:// URL");
             Check(WiredSession.ParseAddress("[::1]:2001").Equals(Tuple.Create("::1", 2001)), "bracketed IPv6");
+        }
+
+        static void NewsOrder()
+        {
+            Func<int?, string, NewsPost> post = (second, text) => new NewsPost
+            {
+                Nick = "n",
+                Date = second == null ? (DateTime?)null : new DateTime(2004, 8, 1, 12, 0, second.Value),
+                Text = text
+            };
+            Func<List<NewsPost>, string> order = posts => string.Join("", WiredSession.Chronological(posts).Select(p => p.Text));
+            Check(order(new List<NewsPost> { post(1, "a"), post(2, "b"), post(3, "c") }) == "abc", "an oldest-first reply is kept");
+            Check(order(new List<NewsPost> { post(3, "c"), post(2, "b"), post(1, "a") }) == "abc", "a newest-first reply is reversed");
+            Check(order(new List<NewsPost> { post(5, "c"), post(5, "b"), post(5, "a") }) == "abc", "posts in one second are taken as newest first");
+            Check(order(new List<NewsPost> { post(null, "b"), post(1, "a") }) == "ab", "a reply with a missing date is taken as newest first");
+            Check(order(new List<NewsPost>()) == "", "an empty reply stays empty");
         }
 
         static void Login()
@@ -270,8 +287,11 @@ namespace Swirl.Tests
             var marker = "news " + Guid.NewGuid();
             guest.Do(s => s.PostNews(marker));
             Check(admin.Eventually(s => s.News.LastOrDefault()?.Text == marker && s.News.Last().Nick == "Guest"), "posted news arrives");
+            // The reloaded list holds new objects, so its last post is another one.
+            var announced = admin.Get(s => s.News.LastOrDefault());
             admin.Do(s => s.ReloadNews());
-            Check(admin.Eventually(s => s.News.LastOrDefault()?.Text == marker && s.News.Last().Date != null), "reloaded news has it with a date");
+            Check(admin.Eventually(s => s.News.LastOrDefault() != announced && s.News.LastOrDefault()?.Text == marker && s.News.Last().Date != null),
+                  "reloaded news has it with a date");
         }
 
         static void Files()

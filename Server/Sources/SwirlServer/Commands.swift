@@ -353,8 +353,10 @@ extension WiredServer {
     // MARK: News
 
     private func newsList(_ c: Client) {
+        // RFC 2 §7.3.13 says "ascending", but the original server sends the
+        // newest post first and classic clients show the posts as they arrive.
         c.reply {
-            for post in news.posts { c.send(.news, post.fields) }
+            for post in news.posts.reversed() { c.send(.news, post.fields) }
             c.send(.newsDone, ["Done"])
         }
     }

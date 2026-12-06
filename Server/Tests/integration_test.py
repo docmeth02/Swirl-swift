@@ -301,7 +301,7 @@ admin.send("POST", "second post")
 admin.expect(322)
 guest.send("NEWS")
 posts, done = guest.collect(320, 321)
-check([p[2] for p in posts] == ["first post", "second post"] and done == ["Done"], "NEWS lists posts oldest first")
+check([p[2] for p in posts] == ["second post", "first post"] and done == ["Done"], "NEWS lists posts newest first")
 guest.send("CLEARNEWS")
 check(guest.expect(516) is not None, "guest CLEARNEWS gives 516")
 
