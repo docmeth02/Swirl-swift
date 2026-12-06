@@ -138,12 +138,27 @@ public enum WiredPath {
         dir == "/" || dir.isEmpty ? "/" + name : dir + "/" + name
     }
 
+    /// The components of a path. It is split at every "/" byte, the way the
+    /// file system does it. Splitting a String by Character would miss a "/"
+    /// that forms one Character with a combining mark next to it.
+    public static func components(_ path: String) -> [String] {
+        path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     public static func parent(_ path: String) -> String {
-        let parts = path.split(separator: "/")
-        return "/" + parts.dropLast().joined(separator: "/")
+        "/" + components(path).dropLast().joined(separator: "/")
     }
 
     public static func name(_ path: String) -> String {
-        path.split(separator: "/").last.map(String.init) ?? "/"
+        components(path).last ?? "/"
+    }
+
+    /// Whether a path sent by a server can name a file or folder: it has at
+    /// least one component, none is "." or "..", and it contains no NUL. Names
+    /// from listings end up in local paths when downloading, so anything else
+    /// is refused.
+    static func isItemPath(_ path: String) -> Bool {
+        let components = components(path)
+        return !components.isEmpty && !path.utf8.contains(0) && !components.contains { $0 == "." || $0 == ".." }
     }
 }

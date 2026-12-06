@@ -82,7 +82,8 @@ folder downloads, search and resumed downloads:
 SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> swift test
 ```
 
-Without those variables the tests are skipped.
+Without those variables only the tests that need no server run (`WireTests`);
+the rest are skipped.
 
 ## Notes
 
