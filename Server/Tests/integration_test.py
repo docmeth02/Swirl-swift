@@ -323,6 +323,19 @@ time.sleep(0.5)
 guest.send("PUT", "/Uploads/mismatch.bin", len(big), wired_checksum(big))
 check(guest.expect(522) is not None, "resume with different content gives 522 Checksum Mismatch")
 
+# A "/" joined to a neighbouring combining or prepending character is one
+# character in a string, but still a separator in a path. FOLDER answers
+# nothing when it works, so every probe must come back with an error.
+guest.send("FOLDER", "/Uploads/a\u0600")
+replies = []
+for command in (("LIST", "/Uploads/a\u0600/.."), ("FOLDER", "/Uploads/a\u0600/.hidden"), ("FOLDER", "/Uploads/a\u0600/.wired"),
+                ("FOLDER", "/Uploads/.\u0301x"), ("FOLDER", "/Uploads/\u200c.hidden"), ("FOLDER", "/Uploads/\ufeffx"),
+                ("MOVE", "/Uploads/Stuff", "/Uploads/Stuff/\u0301x")):
+    (admin if command[0] == "MOVE" else guest).send(*command)
+    reply = (admin if command[0] == "MOVE" else guest).recv(2)
+    replies.append(reply[0] if reply else None)
+check(replies == [520] * 6 + [516], f"path components hidden in a character are still checked (got {replies})")
+
 print("Drop box")
 upload(guest, "/Drop Box/secret.txt", b"for admins only")
 guest.send("LIST", "/Drop Box")
