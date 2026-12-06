@@ -205,9 +205,14 @@ final class SessionTests: XCTestCase {
         let guest = try connected("Guest")
         let marker = "news \(UUID().uuidString)"
         on(guest) { guest.postNews(marker) }
-        XCTAssertTrue(eventually(admin) { admin.news.last?.text == marker && admin.news.last?.nick == "Guest" })
+        XCTAssertTrue(eventually(admin) { admin.news.first?.text == marker && admin.news.first?.nick == "Guest" },
+                      "a new post goes on top")
+        on(admin) { admin.postNews(marker + " (newer)") }
+        XCTAssertTrue(eventually(admin) { admin.news.first?.text == marker + " (newer)" })
         on(admin) { admin.reloadNews() }
-        XCTAssertTrue(eventually(admin) { admin.news.last?.text == marker && admin.news.last?.date != nil })
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(eventually(admin) { admin.news.count >= 2 && admin.news[0].text == marker + " (newer)" && admin.news[1].text == marker },
+                      "after reloading, newest is still on top")
     }
 
     func testFilesAndTransfers() throws {
@@ -340,5 +345,37 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(eventually(guest) { events.contains { if case .kicked("Admin", "bye", false) = $0 { return true }; return false } })
         XCTAssertTrue(eventually(guest) { guest.status == .disconnected })
         XCTAssertTrue(eventually(admin) { admin.user(guestID) == nil && admin.publicRoom!.lines.contains { $0.text == "Guest was kicked by Admin: bye." } })
+    }
+}
+
+/// News ordering, no server needed.
+final class NewsOrderingTests: XCTestCase {
+    func post(_ text: String, _ seconds: TimeInterval?) -> NewsPost {
+        NewsPost(nick: "n", date: seconds.map { Date(timeIntervalSince1970: 1_000_000 + $0) }, text: text)
+    }
+
+    func testOldestFirstServer() {
+        let sorted = WiredSession.newestFirst([post("a", 1), post("b", 2), post("c", 3)])
+        XCTAssertEqual(sorted.map(\.text), ["c", "b", "a"])
+    }
+
+    func testNewestFirstServer() {
+        let sorted = WiredSession.newestFirst([post("c", 3), post("b", 2), post("a", 1)])
+        XCTAssertEqual(sorted.map(\.text), ["c", "b", "a"])
+    }
+
+    func testSameSecondKeepsServerOrder() {
+        // Oldest-first server: within one second, later in the list is newer.
+        XCTAssertEqual(WiredSession.newestFirst([post("a", 1), post("b", 5), post("c", 5)]).map(\.text), ["c", "b", "a"])
+        // Newest-first server: earlier in the list is newer.
+        XCTAssertEqual(WiredSession.newestFirst([post("c", 5), post("b", 5), post("a", 1)]).map(\.text), ["c", "b", "a"])
+    }
+
+    func testMissingDatesFallBackToSpecOrder() {
+        XCTAssertEqual(WiredSession.newestFirst([post("a", nil), post("b", 2), post("c", nil)]).map(\.text), ["c", "b", "a"])
+    }
+
+    func testEmpty() {
+        XCTAssertTrue(WiredSession.newestFirst([]).isEmpty)
     }
 }

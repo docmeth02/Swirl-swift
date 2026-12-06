@@ -43,6 +43,7 @@ public final class WiredSession {
     public private(set) var myID: UInt32 = 0
     public private(set) var privileges = Privileges()
     public private(set) var rooms: [UInt32: ChatRoom] = [:]
+    /// Newest first.
     public private(set) var news: [NewsPost] = []
     public private(set) var conversations: [Conversation] = []
     public private(set) var invitations: [Invitation] = []
@@ -411,8 +412,8 @@ public final class WiredSession {
         case 310: pendingUserLists[m.id(0), default: []].append(User(message: m))
         case 311: userListDone(m)
         case 320: pendingNews = (pendingNews ?? []) + [NewsPost(nick: m[0], date: m.date(1), text: m[2])]
-        case 321: news = pendingNews ?? []; pendingNews = nil
-        case 322: news.append(NewsPost(nick: m[0], date: m.date(1), text: m[2]))
+        case 321: news = Self.newestFirst(pendingNews ?? []); pendingNews = nil
+        case 322: news.insert(NewsPost(nick: m[0], date: m.date(1), text: m[2]), at: 0)
         case 330: privateChatCreated(m)
         case 331: invited(m)
         case 332: addLine(.event, "\(nick(m.id(1))) declined the invitation.", to: m.id(0))
@@ -818,6 +819,23 @@ public final class WiredSession {
     }
 
     // MARK: News
+
+    /// Servers differ in the order they send news (the spec says oldest first,
+    /// classic servers send newest first), so order by each post's date.
+    /// Posts from the same second keep the server's own order; without dates,
+    /// the server's order is taken as oldest first, per the spec.
+    static func newestFirst(_ posts: [NewsPost]) -> [NewsPost] {
+        let dates = posts.compactMap(\.date)
+        guard dates.count == posts.count, let first = dates.first, let last = dates.last else {
+            return posts.reversed()
+        }
+        let serverSentNewestFirst = first > last
+        return posts.enumerated().sorted { a, b in
+            let da = a.element.date!, db = b.element.date!
+            if da != db { return da > db }
+            return serverSentNewestFirst ? a.offset < b.offset : a.offset > b.offset
+        }.map(\.element)
+    }
 
     public func reloadNews() {
         pendingNews = nil

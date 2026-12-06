@@ -12,7 +12,7 @@ struct NewsView: View {
 
     var body: some View {
         List {
-            ForEach(session.news.reversed()) { post in
+            ForEach(session.news) { post in  // newest first
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(post.nick).bold()

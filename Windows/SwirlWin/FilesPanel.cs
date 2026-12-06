@@ -84,7 +84,7 @@ namespace Swirl.Windows
             }
             var bold = new Font(view.Font, FontStyle.Bold);
             var small = new Font(view.Font.FontFamily, Math.Max(7f, view.Font.Size * 0.85f));
-            foreach (var p in Enumerable.Reverse(Session.News))
+            foreach (var p in Session.News) // newest first
             {
                 if (view.TextLength > 0) view.AppendText("\n\n");
                 view.SelectionStart = view.TextLength;

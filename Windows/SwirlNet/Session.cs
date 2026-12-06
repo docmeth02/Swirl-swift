@@ -60,6 +60,7 @@ namespace Swirl.Core
         public uint MyId { get; private set; }
         public Privileges Privileges { get; private set; } = new Privileges();
         public Dictionary<uint, ChatRoom> Rooms { get; } = new Dictionary<uint, ChatRoom>();
+        /// <summary>Newest first.</summary>
         public List<NewsPost> News { get; private set; } = new List<NewsPost>();
         public List<Conversation> Conversations { get; } = new List<Conversation>();
         public List<Invitation> Invitations { get; } = new List<Invitation>();
@@ -465,12 +466,12 @@ namespace Swirl.Core
                     pendingNews.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
                     break;
                 case 321:
-                    News = pendingNews ?? new List<NewsPost>();
+                    News = NewestFirst(pendingNews ?? new List<NewsPost>());
                     pendingNews = null;
                     NewsChanged?.Invoke();
                     break;
                 case 322:
-                    News.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
+                    News.Insert(0, new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
                     NewsChanged?.Invoke();
                     break;
                 case 330: OnPrivateChatCreated(m); break;
@@ -1053,6 +1054,29 @@ namespace Swirl.Core
         public void Ban(uint userId, string reason) => Send("BAN", NickOf(userId), userId.ToString(), reason ?? "");
 
         // MARK: News
+
+        /// <summary>
+        /// Servers differ in the order they send news (the spec says oldest first,
+        /// classic servers send newest first), so order by each post's date. Posts from
+        /// the same second keep the server's own order; without dates, the server's
+        /// order is taken as oldest first, per the spec.
+        /// </summary>
+        public static List<NewsPost> NewestFirst(List<NewsPost> posts)
+        {
+            if (posts.Count == 0 || posts.Any(p => !p.Date.HasValue))
+            {
+                var reversed = new List<NewsPost>(posts);
+                reversed.Reverse();
+                return reversed;
+            }
+            bool serverSentNewestFirst = posts[0].Date.Value > posts[posts.Count - 1].Date.Value;
+            return posts
+                .Select((post, index) => new { post, index })
+                .OrderByDescending(x => x.post.Date.Value)
+                .ThenBy(x => serverSentNewestFirst ? x.index : -x.index)
+                .Select(x => x.post)
+                .ToList();
+        }
 
         public void ReloadNews()
         {

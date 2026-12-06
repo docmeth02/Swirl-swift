@@ -269,9 +269,22 @@ namespace Swirl.Tests
             var guest = Connected("Guest", false);
             var marker = "news " + Guid.NewGuid();
             guest.Do(s => s.PostNews(marker));
-            Check(admin.Eventually(s => s.News.LastOrDefault()?.Text == marker && s.News.Last().Nick == "Guest"), "posted news arrives");
+            Check(admin.Eventually(s => s.News.FirstOrDefault()?.Text == marker && s.News[0].Nick == "Guest"), "a new post goes on top");
+            admin.Do(s => s.PostNews(marker + " (newer)"));
+            Check(admin.Eventually(s => s.News.FirstOrDefault()?.Text == marker + " (newer)"), "a newer post goes above it");
             admin.Do(s => s.ReloadNews());
-            Check(admin.Eventually(s => s.News.LastOrDefault()?.Text == marker && s.News.Last().Date != null), "reloaded news has it with a date");
+            Thread.Sleep(500);
+            Check(admin.Eventually(s => s.News.Count >= 2 && s.News[0].Text == marker + " (newer)" && s.News[1].Text == marker && s.News[0].Date != null),
+                  "after reloading, newest is still on top");
+
+            // Ordering without a server: both server orders, same-second ties, missing dates.
+            Func<string, int?, NewsPost> post = (t, sec) => new NewsPost { Text = t, Date = sec.HasValue ? (DateTime?)new DateTime(2026, 1, 1).AddSeconds(sec.Value) : null };
+            Func<List<NewsPost>, string> order = l => string.Join("", WiredSession.NewestFirst(l).Select(p => p.Text));
+            Check(order(new List<NewsPost> { post("a", 1), post("b", 2), post("c", 3) }) == "cba", "oldest-first server");
+            Check(order(new List<NewsPost> { post("c", 3), post("b", 2), post("a", 1) }) == "cba", "newest-first server");
+            Check(order(new List<NewsPost> { post("a", 1), post("b", 5), post("c", 5) }) == "cba", "same second, oldest-first server");
+            Check(order(new List<NewsPost> { post("c", 5), post("b", 5), post("a", 1) }) == "cba", "same second, newest-first server");
+            Check(order(new List<NewsPost> { post("a", null), post("b", 2), post("c", null) }) == "cba", "missing dates fall back to spec order");
         }
 
         static void Files()
