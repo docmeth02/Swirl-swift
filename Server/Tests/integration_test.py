@@ -476,6 +476,31 @@ admin.send("KICK", alice.id, "bye")
 k = guest.expect(306)
 check(k == [str(alice.id), str(admin.id), "bye"], "KICK broadcasts 306")
 check(alice.recv(2) is not None and alice.recv(2) is None, "kicked client is disconnected")
+deaf = Conn(nick="Deaf")
+deaf.send("ICON", 0, "A" * 1_000_000)
+admin.drain(1.0); guest.drain()
+for _ in range(40):
+    deaf.send("WHO", 1)     # far more replies than the socket buffers hold, and none of them read
+time.sleep(1.0)
+admin.send("KICK", deaf.id, "bye")
+check(admin.expect(306) is not None, "KICK of a client that isn't reading broadcasts 306")
+deaf.send("MSG", admin.id, "still here")
+check(admin.expect(305, timeout=1) is None, "a kicked client's commands are ignored")
+admin.send("KICK", deaf.id, "again")
+check(admin.expect(512) is not None, "a kicked client can't be kicked again")
+time.sleep(6)               # longer than the server waits for its last writes to go out
+deaf.sock.settimeout(5)
+received, closed = 0, False
+try:
+    while not closed:
+        chunk = deaf.sock.recv(1 << 20)
+        received += len(chunk)
+        closed = not chunk
+except socket.timeout:
+    pass
+except (ssl.SSLError, OSError):
+    closed = True
+check(closed and received < 20_000_000, "a kicked client that isn't reading is disconnected without waiting for it")
 admin.send("BAN", guest.id, "banned!")
 check(admin.expect(307) == [str(guest.id), str(admin.id), "banned!"], "BAN broadcasts 307")
 time.sleep(0.3)
