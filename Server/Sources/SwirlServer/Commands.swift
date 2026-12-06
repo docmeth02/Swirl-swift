@@ -491,28 +491,37 @@ extension WiredServer {
         guard !files.exists(url).exists else { throw WiredError(.fileExists) }
         let limit = c.privileges[.uploadLimit]
         if limit > 0 && transferCount(for: c, kind: .upload) >= limit { throw WiredError(.queueLimitExceeded) }
-        guard !transfers.contains(where: { $0.kind == .upload && $0.finalURL == url }) else { throw WiredError(.fileExists) }
-
         let partial = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + Wired.partialSuffix)
+        let claims = Set([url, partial].map(FileStore.collisionKey))
+        guard !transfers.contains(where: { !$0.claims.isDisjoint(with: claims) }) else { throw WiredError(.fileExists) }
+
         let clientChecksum = cmd[2].lowercased()
-        let speed = c.privileges[.uploadSpeed]
+        // Registered before the partial file is checked off the loop, so that a
+        // second PUT for this file, and the client's upload limit, see it.
+        let transfer = Transfer(kind: .upload, client: c, path: path, url: partial, finalURL: url, size: size,
+                                offset: 0, speedLimit: c.privileges[.uploadSpeed], state: .preparing, claims: claims)
+        transfers.append(transfer)
 
         offload({ () -> Int64? in
-            // Resume only when the partial file covers the whole checksummed
-            // first megabyte; anything smaller is simply restarted.
+            // A partial file shorter than the checksummed first megabyte is
+            // simply restarted.
             let partialSize = FileStore.size(of: partial)
             guard FileManager.default.fileExists(atPath: partial.path),
-                  partialSize >= Int64(Wired.checksumLength), partialSize <= size else { return 0 }
-            return FileStore.wiredChecksum(of: partial) == clientChecksum ? partialSize : nil
+                  partialSize >= Int64(Wired.checksumLength) else { return 0 }
+            // Any other is resumed, or left alone if it can't be the start of this file.
+            guard partialSize <= size, FileStore.wiredChecksum(of: partial) == clientChecksum else { return nil }
+            return partialSize
         }) { [weak self] result in
-            guard let self, self.clients[c.id] === c else { return }
+            // Removed already if its client disconnected in the meantime.
+            guard let self, !transfer.finished else { return }
             switch result {
             case .success(let offset?):
-                self.enqueue(Transfer(kind: .upload, client: c, path: path, url: partial, finalURL: url,
-                                      size: size, offset: offset, speedLimit: speed))
+                self.enqueuePrepared(transfer, at: offset)
             case .success(nil):
+                self.removeTransfer(transfer)
                 c.sendError(.checksumMismatch)
             case .failure:
+                self.removeTransfer(transfer)
                 c.sendError(.commandFailed)
             }
         }
