@@ -24,13 +24,20 @@ final class TransferOffsetTests: XCTestCase {
     }
 
     /// Answers the transfer that is waiting with a 400 at `offset` and returns the state that gives.
+    /// An upload sends its PUT only once the file's checksum is there, and
+    /// a 400 before that need not be taken, so this tries for a while.
     private func answerReady(at offset: Int, path: String? = nil) -> TransferItem.State? {
-        session.queue.sync {
-            session.handle(WiredMessage(code: 400, fields: [path ?? remote, String(offset), "key"]))
-            let transfer = session.transfers.first
-            if let transfer { session.cancel(transfer.id) }
-            return transfer?.state
-        }
+        let deadline = Date().addingTimeInterval(5)
+        var state: TransferItem.State?
+        repeat {
+            if state != nil { Thread.sleep(forTimeInterval: 0.02) }
+            state = session.queue.sync {
+                session.handle(WiredMessage(code: 400, fields: [path ?? remote, String(offset), "key"]))
+                return session.transfers.first?.state
+            }
+        } while state == .preparing && Date() < deadline
+        session.queue.sync { session.transfers.first.map { session.cancel($0.id) } }
+        return state
     }
 
     private func startDownload(listedSize: String) {
