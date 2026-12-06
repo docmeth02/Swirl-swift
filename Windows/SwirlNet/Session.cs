@@ -1,0 +1,1261 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Swirl.Core
+{
+    /// <summary>
+    /// A connection to one Wired 1.1 server and everything known about it.
+    ///
+    /// All state is read and changed through the <c>post</c> callback given to the
+    /// constructor (in a WinForms app, <c>a => form.BeginInvoke(a)</c>), and every
+    /// event is raised there, so the UI can use it directly.
+    /// </summary>
+    public sealed class WiredSession
+    {
+        private readonly Action<Action> post;
+
+        // MARK: Events (raised on the post context)
+
+        /// <summary>Connection status, server info, banner, privileges or your own user changed.</summary>
+        public event Action StatusChanged;
+        public event Action<uint> UsersChanged;
+        public event Action<uint, ChatLine> ChatLineAdded;
+        public event Action<uint> ChatCleared;
+        public event Action<uint> TopicChanged;
+        /// <summary>A private chat was created, joined or left.</summary>
+        public event Action RoomsChanged;
+        public event Action NewsChanged;
+        public event Action<uint> ConversationChanged;
+        public event Action ConversationsChanged;
+        public event Action<string> ListingChanged;
+        public event Action SearchChanged;
+        public event Action<TransferItem> TransferChanged;
+        public event Action TransfersChanged;
+        public event Action AccountsChanged;
+        public event Action<SessionNotification> Notification;
+
+        // MARK: Settings
+
+        public string Nick { get; private set; }
+        public string StatusText { get; private set; }
+        public int Icon { get; private set; }
+        public byte[] Image { get; private set; }
+        public string DownloadsFolder { get; set; }
+        /// <summary>The chat the user is looking at; other chats count unread lines.</summary>
+        public uint? ActiveRoom { get; set; }
+        public uint? ActiveConversation { get; set; }
+
+        // MARK: State
+
+        public ConnectionStatus Status { get; private set; } = ConnectionStatus.Disconnected;
+        public string FailureMessage { get; private set; }
+        public string Host { get; private set; } = "";
+        public int Port { get; private set; } = Wired.DefaultPort;
+        public string Login { get; private set; } = "";
+        public ServerInfo ServerInfo { get; private set; }
+        public byte[] Banner { get; private set; }
+        public uint MyId { get; private set; }
+        public Privileges Privileges { get; private set; } = new Privileges();
+        public Dictionary<uint, ChatRoom> Rooms { get; } = new Dictionary<uint, ChatRoom>();
+        public List<NewsPost> News { get; private set; } = new List<NewsPost>();
+        public List<Conversation> Conversations { get; } = new List<Conversation>();
+        public List<Invitation> Invitations { get; } = new List<Invitation>();
+        public Dictionary<string, DirectoryListing> Listings { get; } = new Dictionary<string, DirectoryListing>();
+        public List<FileItem> SearchResults { get; private set; }
+        public bool Searching { get; private set; }
+        public List<TransferItem> Transfers { get; } = new List<TransferItem>();
+        public List<string> UserAccounts { get; private set; } = new List<string>();
+        public List<string> GroupAccounts { get; private set; } = new List<string>();
+
+        public ChatRoom PublicRoom { get { ChatRoom r; return Rooms.TryGetValue(Wired.PublicChat, out r) ? r : null; } }
+        public List<User> Users => PublicRoom?.Users ?? new List<User>();
+        public User Me => PublicRoom?.User(MyId);
+        public IEnumerable<ChatRoom> PrivateRooms => Rooms.Values.Where(r => !r.IsPublic).OrderBy(r => r.Id);
+        public User User(uint id) => PublicRoom?.User(id);
+
+        // MARK: Private state
+
+        private ControlConnection connection;
+        private Action<bool, string> loginCompletion;
+        private string password = "";
+        private readonly Dictionary<uint, List<User>> pendingUserLists = new Dictionary<uint, List<User>>();
+        private List<NewsPost> pendingNews;
+        private readonly Dictionary<string, List<FileItem>> pendingListings = new Dictionary<string, List<FileItem>>();
+        private readonly Dictionary<string, List<Action<DirectoryListing>>> listCallbacks = new Dictionary<string, List<Action<DirectoryListing>>>();
+        private List<FileItem> pendingSearch = new List<FileItem>();
+        private readonly Dictionary<string, List<Action<RemoteFileInfo, string>>> statCallbacks = new Dictionary<string, List<Action<RemoteFileInfo, string>>>();
+        private readonly Dictionary<uint, List<Action<UserInfo>>> infoCallbacks = new Dictionary<uint, List<Action<UserInfo>>>();
+        private readonly Dictionary<string, List<Action<AccountSpec, string>>> accountCallbacks = new Dictionary<string, List<Action<AccountSpec, string>>>();
+        private List<string> pendingUserAccounts = new List<string>();
+        private List<string> pendingGroupAccounts = new List<string>();
+        private readonly Queue<uint?> privateChatInvites = new Queue<uint?>();
+        private readonly HashSet<string> quietFolders = new HashSet<string>();
+        private string lastCommand, lastKey;
+
+        private sealed class Runtime
+        {
+            public string PartialPath;
+            public DataConnection Connection;
+            public DateTime Start = DateTime.UtcNow;
+            public long Pending;
+            public int Scheduled;
+        }
+        private readonly Dictionary<Guid, Runtime> runtime = new Dictionary<Guid, Runtime>();
+
+        public WiredSession(string nick, string status, byte[] image, string downloadsFolder, Action<Action> post)
+        {
+            Nick = nick;
+            StatusText = status ?? "";
+            Image = image;
+            DownloadsFolder = downloadsFolder;
+            this.post = post;
+        }
+
+        // MARK: Connecting
+
+        /// <summary>
+        /// Connects and logs in. <paramref name="address"/> may be "host" or "host:port".
+        /// <paramref name="completion"/> gets (success, error message).
+        /// </summary>
+        public void Connect(string address, string login, string password, Action<bool, string> completion)
+        {
+            Disconnect();
+            var parsed = ParseAddress(address);
+            Host = parsed.Item1;
+            Port = parsed.Item2;
+            Login = string.IsNullOrEmpty(login) ? "guest" : login;
+            this.password = password ?? "";
+            Status = ConnectionStatus.Connecting;
+            FailureMessage = null;
+            loginCompletion = completion;
+            StatusChanged?.Invoke();
+
+            var conn = new ControlConnection();
+            connection = conn;
+            conn.MessageReceived += m => post(() => { if (conn == connection) Handle(m); });
+            conn.Closed += e => post(() => { if (conn == connection) ConnectionClosed(e); });
+            conn.ConnectAsync(Host, Port).ContinueWith(t => post(() =>
+            {
+                if (conn != connection) return;
+                if (t.IsFaulted)
+                {
+                    var e = t.Exception?.GetBaseException();
+                    FailLogin("Couldn't connect to " + Host + ":" + Port + ": " + (e?.Message ?? "unknown error"));
+                }
+                else
+                {
+                    conn.Send("HELLO");
+                }
+            }));
+        }
+
+        public void Disconnect()
+        {
+            if (connection == null) return;
+            var conn = connection;
+            connection = null;
+            conn.Close();
+            ResetState();
+            Status = ConnectionStatus.Disconnected;
+            StatusChanged?.Invoke();
+        }
+
+        public static Tuple<string, int> ParseAddress(string address)
+        {
+            var text = (address ?? "").Trim();
+            if (text.StartsWith("wired://", StringComparison.OrdinalIgnoreCase)) text = text.Substring(8);
+            int slash = text.IndexOf('/');
+            if (slash >= 0) text = text.Substring(0, slash);
+            int port;
+            if (text.StartsWith("["))
+            {
+                int close = text.IndexOf(']');
+                if (close > 0)
+                {
+                    var host = text.Substring(1, close - 1);
+                    var rest = text.Substring(close + 1);
+                    if (rest.StartsWith(":") && int.TryParse(rest.Substring(1), out port)) return Tuple.Create(host, port);
+                    return Tuple.Create(host, Wired.DefaultPort);
+                }
+            }
+            var parts = text.Split(':');
+            if (parts.Length == 2 && int.TryParse(parts[1], out port)) return Tuple.Create(parts[0], port);
+            return Tuple.Create(text, Wired.DefaultPort);
+        }
+
+        private void FailLogin(string message)
+        {
+            var completion = loginCompletion;
+            loginCompletion = null;
+            var conn = connection;
+            connection = null;
+            conn?.Close();
+            ResetState();
+            Status = ConnectionStatus.Failed;
+            FailureMessage = message;
+            StatusChanged?.Invoke();
+            completion?.Invoke(false, message);
+        }
+
+        private void ConnectionClosed(Exception error)
+        {
+            if (loginCompletion != null)
+            {
+                FailLogin("The server closed the connection" + (error != null ? " (" + error.Message + ")" : "") + ".");
+                return;
+            }
+            connection = null;
+            ResetState();
+            Status = ConnectionStatus.Disconnected;
+            StatusChanged?.Invoke();
+            Notify(new SessionNotification { Kind = NotificationKind.Disconnected, Text = error?.Message });
+        }
+
+        private void ResetState()
+        {
+            foreach (var pair in runtime) pair.Value.Connection?.Cancel();
+            runtime.Clear();
+            foreach (var t in Transfers.Where(t => t.IsActive))
+            {
+                t.State = TransferState.Failed;
+                t.Error = "Disconnected";
+            }
+            Rooms.Clear();
+            Listings.Clear();
+            Invitations.Clear();
+            pendingUserLists.Clear();
+            pendingListings.Clear();
+            listCallbacks.Clear();
+            statCallbacks.Clear();
+            infoCallbacks.Clear();
+            accountCallbacks.Clear();
+            privateChatInvites.Clear();
+            SearchResults = null;
+            Searching = false;
+            lastCommand = lastKey = null;
+            MyId = 0;
+            RoomsChanged?.Invoke();
+            TransfersChanged?.Invoke();
+        }
+
+        private void Send(string name, string key, params string[] fields)
+        {
+            lastCommand = name;
+            lastKey = key ?? "";
+            connection?.Send(name, fields);
+        }
+
+        private void Notify(SessionNotification n) => Notification?.Invoke(n);
+
+        public static readonly string ClientVersion = MakeClientVersion();
+
+        private static string MakeClientVersion()
+        {
+            string os = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "Windows"
+                : RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "Darwin" : "Linux";
+            string arch;
+            switch (RuntimeInformation.OSArchitecture)
+            {
+                case Architecture.X64: arch = "x86_64"; break;
+                case Architecture.X86: arch = "i386"; break;
+                case Architecture.Arm64: arch = "arm64"; break;
+                default: arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(); break;
+            }
+            return "Swirl for Windows/1.0 (" + os + "; " + Environment.OSVersion.Version + "; " + arch + ")";
+        }
+
+        // MARK: Incoming messages
+
+        private void Handle(WiredMessage m)
+        {
+            switch (m.Code)
+            {
+                case 200: OnServerInformation(m); break;
+                case 201: OnLoginSucceeded(m); break;
+                case 202: break;
+                case 203: Banner = Core.User.Base64(m[0]); StatusChanged?.Invoke(); break;
+                case 300: OnChat(m, false); break;
+                case 301: OnChat(m, true); break;
+                case 302: OnClientJoined(m); break;
+                case 303: OnClientLeft(m); break;
+                case 304: OnStatusChange(m); break;
+                case 305: OnPrivateMessage(m); break;
+                case 306: OnClientRemoved(m, false); break;
+                case 307: OnClientRemoved(m, true); break;
+                case 308: OnUserInfo(m); break;
+                case 309: OnBroadcast(m); break;
+                case 310:
+                    {
+                        List<User> list;
+                        if (!pendingUserLists.TryGetValue(m.Id(0), out list)) pendingUserLists[m.Id(0)] = list = new List<User>();
+                        list.Add(Core.User.From(m));
+                        break;
+                    }
+                case 311: OnUserListDone(m); break;
+                case 320:
+                    if (pendingNews == null) pendingNews = new List<NewsPost>();
+                    pendingNews.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
+                    break;
+                case 321:
+                    News = pendingNews ?? new List<NewsPost>();
+                    pendingNews = null;
+                    NewsChanged?.Invoke();
+                    break;
+                case 322:
+                    News.Add(new NewsPost { Nick = m[0], Date = m.Date(1), Text = m[2] });
+                    NewsChanged?.Invoke();
+                    break;
+                case 330: OnPrivateChatCreated(m); break;
+                case 331: OnInvited(m); break;
+                case 332: AddLine(m.Id(0), ChatLineKind.Event, NickOf(m.Id(1)) + " declined the invitation.", "", 0); break;
+                case 340:
+                    UpdateUser(m.Id(0), u => u.Image = Core.User.Base64(m[1]));
+                    break;
+                case 341: OnTopic(m); break;
+                case 400: OnTransferReady(m); break;
+                case 401: OnTransferQueued(m); break;
+                case 402: OnFileInfo(m); break;
+                case 410:
+                    {
+                        var item = FileItem.From(m);
+                        var parent = WiredPath.Parent(item.Path);
+                        List<FileItem> list;
+                        if (!pendingListings.TryGetValue(parent, out list)) pendingListings[parent] = list = new List<FileItem>();
+                        list.Add(item);
+                        break;
+                    }
+                case 411: OnListingDone(m); break;
+                case 420: pendingSearch.Add(FileItem.From(m)); break;
+                case 421:
+                    SearchResults = pendingSearch;
+                    pendingSearch = new List<FileItem>();
+                    Searching = false;
+                    SearchChanged?.Invoke();
+                    break;
+                case 600: OnAccount(m, false); break;
+                case 601: OnAccount(m, true); break;
+                case 602:
+                    Privileges = new Privileges(m.Fields);
+                    StatusChanged?.Invoke();
+                    break;
+                case 610: pendingUserAccounts.Add(m[0]); break;
+                case 611:
+                    UserAccounts = pendingUserAccounts.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+                    pendingUserAccounts = new List<string>();
+                    AccountsChanged?.Invoke();
+                    break;
+                case 620: pendingGroupAccounts.Add(m[0]); break;
+                case 621:
+                    GroupAccounts = pendingGroupAccounts.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+                    pendingGroupAccounts = new List<string>();
+                    AccountsChanged?.Invoke();
+                    break;
+                default:
+                    if (m.Code >= 500 && m.Code < 600) OnError(m);
+                    break;
+            }
+        }
+
+        private void OnServerInformation(WiredMessage m)
+        {
+            ServerInfo = new ServerInfo
+            {
+                AppVersion = m[0], ProtocolVersion = m[1], Name = m[2], Description = m[3],
+                StartTime = m.Date(4), FilesCount = m.Int(5), FilesSize = m.Long(6),
+            };
+            if (loginCompletion != null && connection != null)
+            {
+                connection.Send("NICK", string.IsNullOrEmpty(Nick) ? Login : Nick);
+                connection.Send("ICON", Icon.ToString(), Image != null ? Convert.ToBase64String(Image) : "");
+                connection.Send("STATUS", StatusText);
+                connection.Send("CLIENT", ClientVersion);
+                connection.Send("USER", Login);
+                connection.Send("PASS", string.IsNullOrEmpty(password) ? "" : Wired.Sha1Hex(password));
+            }
+            StatusChanged?.Invoke();
+        }
+
+        private void OnLoginSucceeded(WiredMessage m)
+        {
+            MyId = m.Id(0);
+            Status = ConnectionStatus.Connected;
+            if (!Rooms.ContainsKey(Wired.PublicChat)) Rooms[Wired.PublicChat] = new ChatRoom(Wired.PublicChat);
+            var completion = loginCompletion;
+            loginCompletion = null;
+            connection?.Send("WHO", "1");
+            connection?.Send("PRIVILEGES");
+            connection?.Send("NEWS");
+            connection?.Send("BANNER");
+            StatusChanged?.Invoke();
+            completion?.Invoke(true, null);
+        }
+
+        private string NickOf(uint id)
+        {
+            foreach (var room in Rooms.Values)
+            {
+                var u = room.User(id);
+                if (u != null) return u.Nick;
+            }
+            var c = Conversations.FirstOrDefault(x => x.UserId == id);
+            return c != null ? c.Nick : "User " + id;
+        }
+
+        private void AddLine(uint roomId, ChatLineKind kind, string text, string nick, uint userId)
+        {
+            ChatRoom room;
+            if (!Rooms.TryGetValue(roomId, out room)) return;
+            var line = new ChatLine { Date = DateTime.Now, Kind = kind, Text = text, Nick = nick, UserId = userId };
+            room.Lines.Add(line);
+            if (room.Lines.Count > 5000) room.Lines.RemoveRange(0, 1000);
+            if (ActiveRoom != roomId && kind != ChatLineKind.Event)
+            {
+                room.Unread++;
+                RoomsChanged?.Invoke();
+            }
+            ChatLineAdded?.Invoke(roomId, line);
+        }
+
+        private void OnChat(WiredMessage m, bool action)
+        {
+            uint roomId = m.Id(0), userId = m.Id(1);
+            AddLine(roomId, action ? ChatLineKind.Action : ChatLineKind.Say, m[2], NickOf(userId), userId);
+        }
+
+        private void OnClientJoined(WiredMessage m)
+        {
+            uint roomId = m.Id(0);
+            ChatRoom room;
+            if (!Rooms.TryGetValue(roomId, out room)) return;
+            var user = Core.User.From(m);
+            int i = room.Users.FindIndex(u => u.Id == user.Id);
+            if (i >= 0) room.Users[i] = user; else room.Users.Add(user);
+            UsersChanged?.Invoke(roomId);
+            if (!room.IsPublic) RoomsChanged?.Invoke();
+            AddLine(roomId, ChatLineKind.Event, user.Nick + " joined.", "", 0);
+        }
+
+        private void OnClientLeft(WiredMessage m)
+        {
+            uint roomId = m.Id(0), userId = m.Id(1);
+            ChatRoom room;
+            if (!Rooms.TryGetValue(roomId, out room)) return;
+            var user = room.User(userId);
+            if (user == null) return;
+            room.Users.Remove(user);
+            UsersChanged?.Invoke(roomId);
+            if (!room.IsPublic) RoomsChanged?.Invoke();
+            AddLine(roomId, ChatLineKind.Event, user.Nick + " left.", "", 0);
+            if (roomId == Wired.PublicChat) RemoveEverywhere(userId);
+        }
+
+        private void RemoveEverywhere(uint userId)
+        {
+            foreach (var room in Rooms.Values.Where(r => !r.IsPublic).ToList())
+            {
+                var user = room.User(userId);
+                if (user == null) continue;
+                room.Users.Remove(user);
+                UsersChanged?.Invoke(room.Id);
+                AddLine(room.Id, ChatLineKind.Event, user.Nick + " left.", "", 0);
+            }
+            Invitations.RemoveAll(i => i.FromUser == userId);
+            RoomsChanged?.Invoke();
+        }
+
+        private void UpdateUser(uint id, Action<User> change)
+        {
+            foreach (var room in Rooms.Values)
+            {
+                var u = room.User(id);
+                if (u == null) continue;
+                change(u);
+                UsersChanged?.Invoke(room.Id);
+            }
+            if (id == MyId) StatusChanged?.Invoke();
+        }
+
+        private void OnStatusChange(WiredMessage m)
+        {
+            uint id = m.Id(0);
+            var existing = User(id);
+            var oldNick = existing?.Nick;
+            UpdateUser(id, u =>
+            {
+                u.Idle = m.Bool(1); u.Admin = m.Bool(2); u.Icon = m.Int(3); u.Nick = m[4];
+                if (m.Fields.Length > 5) u.Status = m[5];
+            });
+            if (oldNick != null && oldNick != m[4])
+            {
+                foreach (var room in Rooms.Values.Where(r => r.User(id) != null).ToList())
+                    AddLine(room.Id, ChatLineKind.Event, oldNick + " is now known as " + m[4] + ".", "", 0);
+                var c = Conversations.FirstOrDefault(x => x.UserId == id);
+                if (c != null)
+                {
+                    c.Nick = m[4];
+                    ConversationsChanged?.Invoke();
+                }
+                RoomsChanged?.Invoke();
+            }
+        }
+
+        private void OnPrivateMessage(WiredMessage m)
+        {
+            uint id = m.Id(0);
+            var nick = NickOf(id);
+            var c = Conversations.FirstOrDefault(x => x.UserId == id);
+            bool created = c == null;
+            if (created)
+            {
+                c = new Conversation { UserId = id, Nick = nick };
+                Conversations.Add(c);
+            }
+            c.Nick = nick;
+            c.Messages.Add(new PrivateMessage { Date = DateTime.Now, Incoming = true, Text = m[1] });
+            if (ActiveConversation != id) c.Unread++;
+            if (created) ConversationsChanged?.Invoke();
+            ConversationChanged?.Invoke(id);
+            ConversationsChanged?.Invoke();
+            Notify(new SessionNotification { Kind = NotificationKind.PrivateMessage, UserId = id, Nick = nick, Text = m[1] });
+        }
+
+        private void OnClientRemoved(WiredMessage m, bool banned)
+        {
+            uint victim = m.Id(0), killer = m.Id(1);
+            string victimNick = NickOf(victim), killerNick = NickOf(killer), reason = m[2];
+            AddLine(Wired.PublicChat, ChatLineKind.Event,
+                victimNick + " was " + (banned ? "banned" : "kicked") + " by " + killerNick + (reason.Length > 0 ? ": " + reason : "") + ".", "", 0);
+            var room = PublicRoom;
+            if (room != null)
+            {
+                room.Users.RemoveAll(u => u.Id == victim);
+                UsersChanged?.Invoke(Wired.PublicChat);
+            }
+            RemoveEverywhere(victim);
+            if (victim == MyId)
+                Notify(new SessionNotification { Kind = NotificationKind.Kicked, Nick = killerNick, Text = reason, Banned = banned });
+        }
+
+        private void OnUserInfo(WiredMessage m)
+        {
+            List<Action<UserInfo>> callbacks;
+            if (!infoCallbacks.TryGetValue(m.Id(0), out callbacks)) return;
+            infoCallbacks.Remove(m.Id(0));
+            var info = UserInfo.From(m);
+            foreach (var cb in callbacks) cb(info);
+        }
+
+        private void OnBroadcast(WiredMessage m)
+        {
+            var nick = NickOf(m.Id(0));
+            AddLine(Wired.PublicChat, ChatLineKind.Broadcast, m[1], nick, m.Id(0));
+            Notify(new SessionNotification { Kind = NotificationKind.Broadcast, UserId = m.Id(0), Nick = nick, Text = m[1] });
+        }
+
+        private void OnUserListDone(WiredMessage m)
+        {
+            uint roomId = m.Id(0);
+            List<User> users;
+            if (!pendingUserLists.TryGetValue(roomId, out users)) users = new List<User>();
+            pendingUserLists.Remove(roomId);
+            ChatRoom room;
+            if (!Rooms.TryGetValue(roomId, out room)) Rooms[roomId] = room = new ChatRoom(roomId);
+            room.Users.Clear();
+            room.Users.AddRange(users);
+            UsersChanged?.Invoke(roomId);
+            if (!room.IsPublic) RoomsChanged?.Invoke();
+            if (roomId == Wired.PublicChat) StatusChanged?.Invoke();
+        }
+
+        private void OnTopic(WiredMessage m)
+        {
+            uint roomId = m.Id(0);
+            ChatRoom room;
+            if (!Rooms.TryGetValue(roomId, out room)) return;
+            var topic = new Topic { Nick = m[1], Login = m[2], Date = m.Date(4), Text = m[5] };
+            // The first topic after login or joining is just shown; later ones are changes.
+            bool isChange = room.Topic != null || room.Lines.Count > 0;
+            room.Topic = topic;
+            TopicChanged?.Invoke(roomId);
+            if (isChange) AddLine(roomId, ChatLineKind.Event, topic.Nick + " changed the topic to \"" + topic.Text + "\".", "", 0);
+        }
+
+        private void OnPrivateChatCreated(WiredMessage m)
+        {
+            uint roomId = m.Id(0);
+            var room = new ChatRoom(roomId);
+            var me = Me;
+            if (me != null) room.Users.Add(me);
+            Rooms[roomId] = room;
+            uint? invite = privateChatInvites.Count > 0 ? privateChatInvites.Dequeue() : null;
+            if (invite.HasValue) connection?.Send("INVITE", invite.Value.ToString(), roomId.ToString());
+            RoomsChanged?.Invoke();
+        }
+
+        private void OnInvited(WiredMessage m)
+        {
+            var invitation = new Invitation { Chat = m.Id(0), FromUser = m.Id(1), FromNick = NickOf(m.Id(1)) };
+            Invitations.RemoveAll(i => i.Chat == invitation.Chat);
+            Invitations.Add(invitation);
+            Notify(new SessionNotification { Kind = NotificationKind.Invitation, Invitation = invitation, Nick = invitation.FromNick, UserId = invitation.FromUser });
+        }
+
+        private void OnListingDone(WiredMessage m)
+        {
+            var path = m[0];
+            List<FileItem> items;
+            if (!pendingListings.TryGetValue(path, out items)) items = new List<FileItem>();
+            pendingListings.Remove(path);
+            var listing = new DirectoryListing
+            {
+                Items = items.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList(),
+                FreeSpace = m.Long(1),
+                Loading = false,
+            };
+            Listings[path] = listing;
+            ListingChanged?.Invoke(path);
+            List<Action<DirectoryListing>> callbacks;
+            if (listCallbacks.TryGetValue(path, out callbacks))
+            {
+                listCallbacks.Remove(path);
+                foreach (var cb in callbacks) cb(listing);
+            }
+        }
+
+        private void OnFileInfo(WiredMessage m)
+        {
+            var kind = m.Int(1);
+            var info = new RemoteFileInfo
+            {
+                Path = m[0], Kind = kind >= 0 && kind <= 3 ? (FileKind)kind : FileKind.File, Size = m.Long(2),
+                Created = m.Date(3), Modified = m.Date(4), Checksum = m[5], Comment = m[6],
+            };
+            List<Action<RemoteFileInfo, string>> callbacks;
+            if (!statCallbacks.TryGetValue(info.Path, out callbacks)) return;
+            statCallbacks.Remove(info.Path);
+            foreach (var cb in callbacks) cb(info, null);
+        }
+
+        private void OnAccount(WiredMessage m, bool group)
+        {
+            var spec = group
+                ? new AccountSpec { Name = m[0], IsGroup = true, Privileges = new Privileges(m.Fields.Skip(1)) }
+                : new AccountSpec { Name = m[0], Password = m[1], Group = m[2], Privileges = new Privileges(m.Fields.Skip(3)) };
+            var key = (group ? "g:" : "u:") + spec.Name;
+            List<Action<AccountSpec, string>> callbacks;
+            if (!accountCallbacks.TryGetValue(key, out callbacks)) return;
+            accountCallbacks.Remove(key);
+            foreach (var cb in callbacks) cb(spec, null);
+        }
+
+        private void OnError(WiredMessage m)
+        {
+            var text = string.IsNullOrEmpty(m[0]) ? "Error " + m.Code : m[0];
+            if (loginCompletion != null)
+            {
+                if (m.Code == 510) FailLogin("Login failed. Check the login and password.");
+                else if (m.Code == 511) FailLogin("You are banned from this server.");
+                else FailLogin("The server refused the login: " + text + ".");
+                return;
+            }
+            string command = lastCommand, key = lastKey ?? "";
+            lastCommand = lastKey = null;
+            switch (command)
+            {
+                case "GET":
+                case "PUT":
+                    {
+                        var t = Transfers.FirstOrDefault(x => x.RemotePath == key &&
+                            (x.State == TransferState.Preparing || x.State == TransferState.Connecting));
+                        if (t != null)
+                        {
+                            t.State = TransferState.Failed;
+                            t.Error = text;
+                            runtime.Remove(t.Id);
+                            TransferChanged?.Invoke(t);
+                            return;
+                        }
+                        break;
+                    }
+                case "STAT":
+                    {
+                        List<Action<RemoteFileInfo, string>> callbacks;
+                        if (statCallbacks.TryGetValue(key, out callbacks))
+                        {
+                            statCallbacks.Remove(key);
+                            foreach (var cb in callbacks) cb(null, text);
+                            return;
+                        }
+                        break;
+                    }
+                case "READUSER":
+                case "READGROUP":
+                    {
+                        var k = (command == "READGROUP" ? "g:" : "u:") + key;
+                        List<Action<AccountSpec, string>> callbacks;
+                        if (accountCallbacks.TryGetValue(k, out callbacks))
+                        {
+                            accountCallbacks.Remove(k);
+                            foreach (var cb in callbacks) cb(null, text);
+                            return;
+                        }
+                        break;
+                    }
+                case "LIST":
+                    {
+                        DirectoryListing listing;
+                        if (Listings.TryGetValue(key, out listing)) listing.Loading = false;
+                        listCallbacks.Remove(key);
+                        ListingChanged?.Invoke(key);
+                        break;
+                    }
+                case "FOLDER":
+                    if (quietFolders.Remove(key)) return;
+                    break;
+            }
+            var what = command != null ? DescribeCommand(command, key) : "";
+            Notify(new SessionNotification { Kind = NotificationKind.Error, Text = what.Length > 0 ? what + ": " + text : text });
+        }
+
+        public static string DescribeCommand(string name, string key)
+        {
+            var labels = new Dictionary<string, string>
+            {
+                { "GET", "Download" }, { "PUT", "Upload" }, { "LIST", "List" }, { "STAT", "Get info" },
+                { "FOLDER", "New folder" }, { "DELETE", "Delete" }, { "MOVE", "Move" }, { "COMMENT", "Comment" },
+                { "TYPE", "Folder type" }, { "MSG", "Private message" }, { "INFO", "Get info" }, { "KICK", "Kick" },
+                { "BAN", "Ban" }, { "TOPIC", "Topic" }, { "BROADCAST", "Broadcast" }, { "POST", "Post news" },
+                { "CLEARNEWS", "Clear news" }, { "CREATEUSER", "Create account" }, { "CREATEGROUP", "Create group" },
+                { "EDITUSER", "Edit account" }, { "EDITGROUP", "Edit group" }, { "DELETEUSER", "Delete account" },
+                { "DELETEGROUP", "Delete group" }, { "READUSER", "Read account" }, { "READGROUP", "Read group" },
+                { "USERS", "List accounts" }, { "GROUPS", "List groups" }, { "SEARCH", "Search" },
+                { "INVITE", "Invite" }, { "JOIN", "Join" },
+            };
+            string label;
+            if (!labels.TryGetValue(name, out label)) label = name;
+            return string.IsNullOrEmpty(key) ? label : label + " " + key;
+        }
+
+        // MARK: Chat
+
+        public void Say(string text, uint room = Wired.PublicChat)
+        {
+            foreach (var line in (text ?? "").Split(new[] { "\r\n", "\n", "\r" }, StringSplitOptions.RemoveEmptyEntries))
+                Send("SAY", "", room.ToString(), line);
+        }
+
+        public void Action(string text, uint room = Wired.PublicChat)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Send("ME", "", room.ToString(), text);
+        }
+
+        public void SetTopic(string text, uint room = Wired.PublicChat) => Send("TOPIC", "", room.ToString(), text ?? "");
+
+        public void Broadcast(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Send("BROADCAST", "", text);
+        }
+
+        public void SendPrivateMessage(string text, uint userId)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Send("MSG", NickOf(userId), userId.ToString(), text);
+            var c = OpenConversation(userId);
+            c.Messages.Add(new PrivateMessage { Date = DateTime.Now, Incoming = false, Text = text });
+            ConversationChanged?.Invoke(userId);
+        }
+
+        /// <summary>Makes sure a conversation exists (for opening an empty thread).</summary>
+        public Conversation OpenConversation(uint userId)
+        {
+            var c = Conversations.FirstOrDefault(x => x.UserId == userId);
+            if (c != null) return c;
+            c = new Conversation { UserId = userId, Nick = NickOf(userId) };
+            Conversations.Add(c);
+            ConversationsChanged?.Invoke();
+            return c;
+        }
+
+        public void CloseConversation(uint userId)
+        {
+            Conversations.RemoveAll(c => c.UserId == userId);
+            ConversationsChanged?.Invoke();
+        }
+
+        public void MarkRoomRead(uint id)
+        {
+            ChatRoom room;
+            if (!Rooms.TryGetValue(id, out room) || room.Unread == 0) return;
+            room.Unread = 0;
+            RoomsChanged?.Invoke();
+        }
+
+        public void MarkConversationRead(uint id)
+        {
+            var c = Conversations.FirstOrDefault(x => x.UserId == id);
+            if (c == null || c.Unread == 0) return;
+            c.Unread = 0;
+            ConversationsChanged?.Invoke();
+        }
+
+        public void ClearChat(uint roomId)
+        {
+            ChatRoom room;
+            if (Rooms.TryGetValue(roomId, out room))
+            {
+                room.Lines.Clear();
+                ChatCleared?.Invoke(roomId);
+            }
+        }
+
+        /// <summary>Creates a private chat, optionally inviting someone straight away.</summary>
+        public void StartPrivateChat(uint? inviting = null)
+        {
+            privateChatInvites.Enqueue(inviting);
+            Send("PRIVCHAT", "");
+        }
+
+        public void Invite(uint userId, uint room) => Send("INVITE", NickOf(userId), userId.ToString(), room.ToString());
+
+        public void Accept(Invitation invitation)
+        {
+            Invitations.RemoveAll(i => i.Chat == invitation.Chat);
+            Rooms[invitation.Chat] = new ChatRoom(invitation.Chat);
+            Send("JOIN", "", invitation.Chat.ToString());
+            Send("WHO", "", invitation.Chat.ToString());
+            RoomsChanged?.Invoke();
+        }
+
+        public void Decline(Invitation invitation)
+        {
+            Invitations.RemoveAll(i => i.Chat == invitation.Chat);
+            Send("DECLINE", "", invitation.Chat.ToString());
+        }
+
+        public void Leave(uint room)
+        {
+            if (room == Wired.PublicChat) return;
+            Send("LEAVE", "", room.ToString());
+            Rooms.Remove(room);
+            RoomsChanged?.Invoke();
+        }
+
+        // MARK: Identity
+
+        public void SetNick(string nick)
+        {
+            Nick = nick;
+            if (Status == ConnectionStatus.Connected) Send("NICK", "", nick);
+        }
+
+        public void SetStatus(string text)
+        {
+            StatusText = text ?? "";
+            if (Status == ConnectionStatus.Connected) Send("STATUS", "", StatusText);
+        }
+
+        public void SetImage(byte[] png)
+        {
+            Image = png;
+            if (Status == ConnectionStatus.Connected) Send("ICON", "", Icon.ToString(), png != null ? Convert.ToBase64String(png) : "");
+        }
+
+        // MARK: Users
+
+        public void GetInfo(uint userId, Action<UserInfo> completion)
+        {
+            List<Action<UserInfo>> list;
+            if (!infoCallbacks.TryGetValue(userId, out list)) infoCallbacks[userId] = list = new List<Action<UserInfo>>();
+            list.Add(completion);
+            Send("INFO", NickOf(userId), userId.ToString());
+        }
+
+        public void Kick(uint userId, string reason) => Send("KICK", NickOf(userId), userId.ToString(), reason ?? "");
+        public void Ban(uint userId, string reason) => Send("BAN", NickOf(userId), userId.ToString(), reason ?? "");
+
+        // MARK: News
+
+        public void ReloadNews()
+        {
+            pendingNews = null;
+            Send("NEWS", "");
+        }
+
+        public void PostNews(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Send("POST", "", text);
+        }
+
+        public void ClearNews()
+        {
+            Send("CLEARNEWS", "");
+            News.Clear();
+            NewsChanged?.Invoke();
+        }
+
+        // MARK: Files
+
+        public void List(string path, Action<DirectoryListing> completion = null)
+        {
+            if (completion != null)
+            {
+                List<Action<DirectoryListing>> list;
+                if (!listCallbacks.TryGetValue(path, out list)) listCallbacks[path] = list = new List<Action<DirectoryListing>>();
+                list.Add(completion);
+            }
+            pendingListings[path] = new List<FileItem>();
+            DirectoryListing listing;
+            if (Listings.TryGetValue(path, out listing)) listing.Loading = true;
+            else Listings[path] = new DirectoryListing();
+            Send("LIST", path, path);
+            ListingChanged?.Invoke(path);
+        }
+
+        /// <summary><paramref name="completion"/> gets the info, or null and an error message.</summary>
+        public void Stat(string path, Action<RemoteFileInfo, string> completion)
+        {
+            List<Action<RemoteFileInfo, string>> list;
+            if (!statCallbacks.TryGetValue(path, out list)) statCallbacks[path] = list = new List<Action<RemoteFileInfo, string>>();
+            list.Add(completion);
+            Send("STAT", path, path);
+        }
+
+        public void Search(string query)
+        {
+            if (string.IsNullOrEmpty(query))
+            {
+                ClearSearch();
+                return;
+            }
+            pendingSearch = new List<FileItem>();
+            Searching = true;
+            Send("SEARCH", "", query);
+            SearchChanged?.Invoke();
+        }
+
+        public void ClearSearch()
+        {
+            SearchResults = null;
+            Searching = false;
+            SearchChanged?.Invoke();
+        }
+
+        public void CreateFolder(string path)
+        {
+            Send("FOLDER", path, path);
+            List(WiredPath.Parent(path));
+        }
+
+        public void Delete(string path)
+        {
+            Send("DELETE", path, path);
+            List(WiredPath.Parent(path));
+        }
+
+        public void Move(string from, string to)
+        {
+            Send("MOVE", from, from, to);
+            List(WiredPath.Parent(from));
+            if (WiredPath.Parent(to) != WiredPath.Parent(from)) List(WiredPath.Parent(to));
+        }
+
+        public void SetComment(string comment, string path) => Send("COMMENT", path, path, comment ?? "");
+
+        public void SetFolderType(FileKind kind, string path)
+        {
+            if (!kind.IsFolder()) return;
+            Send("TYPE", path, path, ((int)kind).ToString());
+            List(WiredPath.Parent(path));
+        }
+
+        // MARK: Accounts
+
+        public void ReloadAccounts()
+        {
+            pendingUserAccounts = new List<string>();
+            pendingGroupAccounts = new List<string>();
+            Send("USERS", "");
+            Send("GROUPS", "");
+        }
+
+        /// <summary><paramref name="completion"/> gets the account, or null and an error message.</summary>
+        public void ReadAccount(string name, bool group, Action<AccountSpec, string> completion)
+        {
+            var key = (group ? "g:" : "u:") + name;
+            List<Action<AccountSpec, string>> list;
+            if (!accountCallbacks.TryGetValue(key, out list)) accountCallbacks[key] = list = new List<Action<AccountSpec, string>>();
+            list.Add(completion);
+            Send(group ? "READGROUP" : "READUSER", name, name);
+        }
+
+        /// <summary>
+        /// Creates or edits an account. For users, <paramref name="newPassword"/> replaces the
+        /// password when not null ("" for no password); null keeps the current one.
+        /// </summary>
+        public void SaveAccount(AccountSpec spec, bool isNew, string newPassword = null)
+        {
+            if (spec.IsGroup)
+            {
+                Send(isNew ? "CREATEGROUP" : "EDITGROUP", spec.Name, new[] { spec.Name }.Concat(spec.Privileges.Fields).ToArray());
+            }
+            else
+            {
+                var pw = newPassword == null ? spec.Password : (newPassword.Length == 0 ? "" : Wired.Sha1Hex(newPassword));
+                Send(isNew ? "CREATEUSER" : "EDITUSER", spec.Name,
+                     new[] { spec.Name, pw, spec.Group ?? "" }.Concat(spec.Privileges.Fields).ToArray());
+            }
+            if (isNew) ReloadAccounts();
+        }
+
+        public void DeleteAccount(string name, bool group)
+        {
+            Send(group ? "DELETEGROUP" : "DELETEUSER", name, name);
+            ReloadAccounts();
+        }
+
+        // MARK: Transfers
+
+        /// <summary>Downloads a file, or a folder with everything in it, into <paramref name="folder"/>.</summary>
+        public void Download(FileItem item, string folder = null)
+        {
+            var destination = folder ?? DownloadsFolder;
+            if (item.Kind.IsFolder()) DownloadFolder(item.Path, Path.Combine(destination, SafeName(item.Name)));
+            else DownloadFile(item.Path, item.Size, destination);
+        }
+
+        /// <summary>Strips characters Windows doesn't allow in file names.</summary>
+        public static string SafeName(string name)
+        {
+            foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+            return name.Length == 0 ? "_" : name;
+        }
+
+        private void DownloadFolder(string path, string local)
+        {
+            Directory.CreateDirectory(local);
+            List(path, listing => { foreach (var item in listing.Items) Download(item, local); });
+        }
+
+        private void DownloadFile(string path, long size, string folder)
+        {
+            Directory.CreateDirectory(folder);
+            var basePath = Path.Combine(folder, SafeName(WiredPath.Name(path)));
+            var destination = basePath;
+            var partial = basePath + Wired.PartialSuffix;
+            if (!File.Exists(partial))
+            {
+                destination = UniquePath(basePath);
+                partial = destination + Wired.PartialSuffix;
+            }
+
+            var item = new TransferItem { Kind = TransferKind.Download, RemotePath = path, LocalPath = destination, Size = size };
+            Transfers.Add(item);
+            runtime[item.Id] = new Runtime { PartialPath = partial };
+            TransfersChanged?.Invoke();
+
+            long partialSize = Wired.FileSize(partial);
+            if (!File.Exists(partial) || partialSize < Wired.ChecksumLength || partialSize > size)
+            {
+                RequestDownload(item, 0);
+                return;
+            }
+            // Resume if the partial file matches the start of the remote one.
+            Stat(path, (info, error) =>
+            {
+                if (info == null) { RequestDownload(item, 0); return; }
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    var local = Wired.Checksum(partial);
+                    post(() => RequestDownload(item, local == info.Checksum ? partialSize : 0));
+                });
+            });
+        }
+
+        private void RequestDownload(TransferItem item, long offset)
+        {
+            if (item.State != TransferState.Preparing) return;
+            item.Offset = offset;
+            item.Transferred = offset;
+            Send("GET", item.RemotePath, item.RemotePath, offset.ToString());
+            TransferChanged?.Invoke(item);
+        }
+
+        /// <summary>Uploads a file or a whole folder into the remote folder <paramref name="directory"/>.</summary>
+        public void Upload(string local, string directory)
+        {
+            var name = Path.GetFileName(local.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var remote = WiredPath.Join(directory, name);
+            if (Directory.Exists(local))
+            {
+                quietFolders.Add(remote);
+                Send("FOLDER", remote, remote);
+                foreach (var child in Directory.GetFileSystemEntries(local))
+                {
+                    var attributes = File.GetAttributes(child);
+                    if ((attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0) continue;
+                    Upload(child, remote);
+                }
+                return;
+            }
+            if (!File.Exists(local)) return;
+
+            var item = new TransferItem { Kind = TransferKind.Upload, RemotePath = remote, LocalPath = local, Size = Wired.FileSize(local) };
+            Transfers.Add(item);
+            runtime[item.Id] = new Runtime();
+            TransfersChanged?.Invoke();
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                var checksum = Wired.Checksum(local);
+                post(() =>
+                {
+                    if (item.State != TransferState.Preparing) return;
+                    Send("PUT", remote, remote, item.Size.ToString(), checksum);
+                });
+            });
+        }
+
+        public void Cancel(TransferItem item)
+        {
+            if (!item.IsActive) return;
+            item.State = TransferState.Cancelled;
+            Runtime rt;
+            if (runtime.TryGetValue(item.Id, out rt))
+            {
+                runtime.Remove(item.Id);
+                rt.Connection?.Cancel();
+            }
+            TransferChanged?.Invoke(item);
+        }
+
+        public void RemoveTransfer(TransferItem item)
+        {
+            Cancel(item);
+            Transfers.Remove(item);
+            TransfersChanged?.Invoke();
+        }
+
+        public void ClearFinishedTransfers()
+        {
+            Transfers.RemoveAll(t => !t.IsActive);
+            TransfersChanged?.Invoke();
+        }
+
+        private TransferItem WaitingTransfer(string path)
+        {
+            return Transfers.FirstOrDefault(t => t.RemotePath == path &&
+                (t.State == TransferState.Preparing || t.State == TransferState.Queued));
+        }
+
+        private void OnTransferQueued(WiredMessage m)
+        {
+            var t = WaitingTransfer(m[0]);
+            if (t == null) return;
+            t.State = TransferState.Queued;
+            t.QueuePosition = m.Int(1);
+            TransferChanged?.Invoke(t);
+        }
+
+        private void OnTransferReady(WiredMessage m)
+        {
+            var t = WaitingTransfer(m[0]);
+            if (t == null) return;
+            long offset = m.Long(1);
+            var key = m[2];
+            t.State = TransferState.Connecting;
+            t.Offset = offset;
+            t.Transferred = offset;
+
+            Runtime rt;
+            if (!runtime.TryGetValue(t.Id, out rt)) runtime[t.Id] = rt = new Runtime();
+            var connection = new DataConnection();
+            rt.Connection = connection;
+            rt.Start = DateTime.UtcNow;
+            TransferChanged?.Invoke(t);
+
+            // Network threads add to rt.Pending; progress reaches the UI a few times a second.
+            Action<long> progress = bytes =>
+            {
+                Interlocked.Add(ref rt.Pending, bytes);
+                if (Interlocked.Exchange(ref rt.Scheduled, 1) == 0)
+                    System.Threading.Tasks.Task.Delay(200).ContinueWith(_ => post(() => FlushProgress(t, rt)));
+            };
+
+            var task = t.Kind == TransferKind.Download
+                ? connection.DownloadAsync(Host, Port + 1, key, rt.PartialPath, offset, Math.Max(0, t.Size - offset), progress)
+                : connection.UploadAsync(Host, Port + 1, key, t.LocalPath, offset, Math.Max(0, t.Size - offset), progress);
+            task.ContinueWith(done => post(() =>
+            {
+                FlushProgress(t, rt);
+                TransferFinished(t, rt, done.IsFaulted ? done.Exception.GetBaseException() : null);
+            }));
+        }
+
+        private void FlushProgress(TransferItem t, Runtime rt)
+        {
+            Interlocked.Exchange(ref rt.Scheduled, 0);
+            long bytes = Interlocked.Exchange(ref rt.Pending, 0);
+            if (bytes == 0 || !t.IsActive) return;
+            t.Transferred += bytes;
+            if (t.State == TransferState.Connecting) t.State = TransferState.Running;
+            double elapsed = (DateTime.UtcNow - rt.Start).TotalSeconds;
+            if (elapsed > 0.3) t.Speed = (t.Transferred - t.Offset) / elapsed;
+            TransferChanged?.Invoke(t);
+        }
+
+        private void TransferFinished(TransferItem t, Runtime rt, Exception error)
+        {
+            Runtime current;
+            if (!runtime.TryGetValue(t.Id, out current) || current != rt) return; // cancelled meanwhile
+            runtime.Remove(t.Id);
+            if (!t.IsActive) return;
+            if (error != null)
+            {
+                t.State = TransferState.Failed;
+                t.Error = error is OperationCanceledException ? "Stopped" : error.Message;
+            }
+            else
+            {
+                if (t.Kind == TransferKind.Download)
+                {
+                    try
+                    {
+                        var destination = UniquePath(t.LocalPath);
+                        File.Move(rt.PartialPath, destination);
+                        t.LocalPath = destination;
+                    }
+                    catch (Exception e)
+                    {
+                        t.State = TransferState.Failed;
+                        t.Error = "Couldn't save the file: " + e.Message;
+                        TransferChanged?.Invoke(t);
+                        return;
+                    }
+                }
+                t.Transferred = t.Size;
+                t.State = TransferState.Finished;
+                if (t.Kind == TransferKind.Upload) List(WiredPath.Parent(t.RemotePath));
+            }
+            TransferChanged?.Invoke(t);
+        }
+
+        public static string UniquePath(string path)
+        {
+            if (!File.Exists(path) && !Directory.Exists(path)) return path;
+            var dir = Path.GetDirectoryName(path) ?? "";
+            var ext = Path.GetExtension(path);
+            var stem = Path.GetFileNameWithoutExtension(path);
+            for (int n = 2; ; n++)
+            {
+                var candidate = Path.Combine(dir, stem + " " + n + ext);
+                if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            }
+        }
+    }
+}

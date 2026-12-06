@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""End-to-end test of a running Swirl server, speaking Wired 1.1 over TLS.
+
+Usage: integration_test.py <host> <port> <admin-password>
+
+The server should be freshly created (default accounts and folders) with
+totalDownloads set to 1 so queueing can be exercised.
+"""
+import hashlib
+import os
+import socket
+import ssl
+import sys
+import time
+
+EOT, FS, GS, RS = b"\x04", "\x1c", "\x1d", "\x1e"
+HOST, PORT, ADMIN_PASSWORD = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+failures = 0
+
+
+def check(condition, label):
+    global failures
+    print(("  ok   " if condition else "  FAIL ") + label)
+    if not condition:
+        failures += 1
+
+
+def tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def sha1(s):
+    return hashlib.sha1(s.encode()).hexdigest()
+
+
+def wired_checksum(data):
+    return hashlib.sha1(data[:1048576]).hexdigest()
+
+
+class Conn:
+    def __init__(self, login="guest", password="", nick="tester", expect_login=True, send_login=True):
+        raw = socket.create_connection((HOST, PORT), timeout=10)
+        self.sock = tls_context().wrap_socket(raw)
+        self.buf = b""
+        self.id = None
+        self.send("HELLO")
+        self.server_info = self.expect(200)
+        if self.server_info is None:
+            return
+        self.send("NICK", nick)
+        self.send("STATUS", "testing")
+        self.send("CLIENT", "TestClient/1.0 (Python; 3; any)")
+        if not send_login:
+            return
+        self.send("USER", login)
+        self.send("PASS", sha1(password) if password else "")
+        if expect_login:
+            msg = self.expect(201)
+            self.id = int(msg[0])
+
+    def send(self, name, *fields):
+        line = name + (" " + FS.join(str(f) for f in fields) if fields else "")
+        self.sock.sendall(line.encode() + EOT)
+
+    def recv(self, timeout=5):
+        self.sock.settimeout(timeout)
+        while EOT not in self.buf:
+            try:
+                chunk = self.sock.recv(65536)
+            except (socket.timeout, ssl.SSLError):
+                return None
+            if not chunk:
+                return None
+            self.buf += chunk
+        frame, self.buf = self.buf.split(EOT, 1)
+        text = frame.decode()
+        code, _, rest = text.partition(" ")
+        return int(code), (rest.split(FS) if rest else [])
+
+    def expect(self, code, timeout=5):
+        """Read messages until `code` arrives; returns its fields or None."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = self.recv(max(0.1, deadline - time.time()))
+            if msg is None:
+                return None
+            if msg[0] == code:
+                return msg[1]
+            self.last_skipped = msg
+        return None
+
+    def collect(self, item_code, done_code, timeout=5):
+        items = []
+        while True:
+            msg = self.recv(timeout)
+            if msg is None:
+                return items, None
+            if msg[0] == item_code:
+                items.append(msg[1])
+            elif msg[0] == done_code:
+                return items, msg[1]
+
+    def drain(self, wait=0.3):
+        out = []
+        while True:
+            m = self.recv(wait)
+            if m is None:
+                return out
+            out.append(m)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def transfer_socket(key):
+    raw = socket.create_connection((HOST, PORT + 1), timeout=10)
+    s = tls_context().wrap_socket(raw)
+    s.sendall(b"TRANSFER " + key.encode() + EOT)
+    return s
+
+
+def download(conn, path, offset=0):
+    conn.send("GET", path, offset)
+    ready = conn.expect(400)
+    s = transfer_socket(ready[2])
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return ready, data
+
+
+def upload(conn, path, data, stop_after=None):
+    conn.send("PUT", path, len(data), wired_checksum(data))
+    msg = conn.recv()
+    if msg[0] != 400:
+        return msg
+    offset = int(msg[1][1])
+    s = transfer_socket(msg[1][2])
+    end = len(data) if stop_after is None else stop_after
+    s.sendall(data[offset:end])
+    if stop_after is None:
+        # Server closes the connection once the full size has arrived.
+        s.settimeout(10)
+        try:
+            while s.recv(1024):
+                pass
+        except Exception:
+            pass
+    s.close()
+    time.sleep(0.3)
+    return msg
+
+
+print("Login")
+bad = Conn("admin", "wrong", expect_login=False)
+check(bad.expect(510) is not None, "wrong password gives 510 Login Failed")
+bad.close()
+
+admin = Conn("admin", ADMIN_PASSWORD, nick="Admin")
+check(admin.id is not None, f"admin logs in (id {admin.id})")
+check(admin.server_info[1] == "1.1" and len(admin.server_info) == 7, "200 Server Information has 7 fields, protocol 1.1")
+
+guest = Conn(nick="Guesty")
+check(guest.id is not None, f"guest logs in with empty password (id {guest.id})")
+join = admin.expect(302)
+check(join is not None and join[1] == str(guest.id) and join[5] == "Guesty" and len(join) == 11,
+      "admin sees 302 Client Join for guest with 11 fields")
+
+print("Session")
+guest.send("WHO", 1)
+users, done = guest.collect(310, 311)
+check(done == ["1"] and {u[5] for u in users} == {"Admin", "Guesty"}, "WHO 1 lists both users")
+guest.send("PING")
+check(guest.expect(202) == ["Pong"], "PING gives 202 Pong")
+guest.send("BANNER")
+check(guest.expect(203) is not None, "BANNER gives 203")
+guest.send("PRIVILEGES")
+p = guest.expect(602)
+check(p is not None and len(p) == 23, "PRIVILEGES gives 23-field 602")
+guest.send("FROBNICATE")
+check(guest.expect(501) == ["Command Not Recognized"], "unknown command gives 501")
+anon = Conn(expect_login=False, send_login=False)
+anon.send("WHO", 1)
+check(anon.expect(516) is not None, "commands before login give 516")
+anon.close()
+
+print("Chat")
+admin.drain()
+guest.send("SAY", 1, "hello world")
+check(admin.expect(300) == ["1", str(guest.id), "hello world"], "SAY reaches other user as 300")
+check(guest.expect(300) is not None, "sender also receives its own 300")
+guest.send("ME", 1, "waves")
+check(admin.expect(301) == ["1", str(guest.id), "waves"], "ME gives 301")
+guest.send("MSG", admin.id, "psst")
+check(admin.expect(305) == [str(guest.id), "psst"], "MSG gives 305 to recipient")
+guest.send("MSG", 9999, "nobody")
+check(guest.expect(512) is not None, "MSG to unknown user gives 512")
+guest.send("NICK", "Guest2")
+s = admin.expect(304)
+check(s is not None and s[4] == "Guest2" and len(s) == 6, "NICK change broadcasts 304 with status field")
+guest.send("ICON", 3, "aW1hZ2U=")
+check(admin.expect(340) == [str(guest.id), "aW1hZ2U="], "ICON with image gives 340")
+guest.send("TOPIC", 1, "guest topic")
+check(guest.expect(516) is not None, "guest without change-topic gets 516 on public TOPIC")
+admin.send("TOPIC", 1, "Welcome!")
+t = guest.expect(341)
+check(t is not None and t[0] == "1" and t[5] == "Welcome!" and len(t) == 6, "admin TOPIC broadcasts 341")
+admin.send("BROADCAST", "attention")
+check(guest.expect(309) == [str(admin.id), "attention"], "BROADCAST gives 309")
+guest.send("BROADCAST", "nope")
+check(guest.expect(516) is not None, "guest BROADCAST gives 516")
+
+print("Private chat")
+admin.drain(); guest.drain()
+admin.send("PRIVCHAT")
+chat = admin.expect(330)[0]
+check(int(chat) > 1, f"PRIVCHAT creates chat {chat}")
+guest.send("SAY", chat, "sneaky")
+check(guest.expect(516) is not None, "non-member can't SAY into private chat")
+guest.send("JOIN", chat)
+check(guest.expect(516) is not None, "can't JOIN without an invitation")
+admin.send("INVITE", guest.id, chat)
+check(guest.expect(331) == [chat, str(admin.id)], "INVITE gives 331 to invitee")
+admin.send("TOPIC", chat, "secret plans")
+guest.send("JOIN", chat)
+check(admin.expect(302) is not None, "JOIN gives 302 to chat members")
+check(guest.expect(341) is not None, "joiner gets 341 chat topic")
+guest.send("WHO", chat)
+users, _ = guest.collect(310, 311)
+check(len(users) == 2, "WHO on private chat lists 2 users")
+admin.send("SAY", chat, "hi in private")
+check(guest.expect(300) == [chat, str(admin.id), "hi in private"], "private SAY delivered")
+guest.send("LEAVE", chat)
+check(admin.expect(303) == [chat, str(guest.id)], "LEAVE gives 303")
+admin.send("PRIVCHAT")
+chat2 = admin.expect(330)[0]
+admin.send("INVITE", guest.id, chat2)
+guest.expect(331)
+guest.send("DECLINE", chat2)
+check(admin.expect(332) == [chat2, str(guest.id)], "DECLINE gives 332")
+
+print("News")
+guest.send("POST", "first post")
+n = admin.expect(322)
+check(n is not None and n[0] == "Guest2" and n[2] == "first post", "POST broadcasts 322")
+admin.send("POST", "second post")
+guest.send("NEWS")
+posts, done = guest.collect(320, 321)
+check([p[2] for p in posts] == ["first post", "second post"] and done == ["Done"], "NEWS lists posts oldest first")
+guest.send("CLEARNEWS")
+check(guest.expect(516) is not None, "guest CLEARNEWS gives 516")
+
+print("Info")
+guest.send("INFO", admin.id)
+info = guest.expect(308)
+check(info is not None and len(info) == 17 and info[4] == "Admin" and info[9].startswith("TLS"),
+      "INFO gives 17-field 308 with cipher name")
+
+print("Files")
+admin.send("LIST", "/")
+entries, done = admin.collect(410, 411)
+names = {e[0]: e for e in entries}
+check(set(names) == {"/Uploads", "/Drop Box"}, "LIST / shows Uploads and Drop Box")
+check(names["/Uploads"][1] == "2" and names["/Drop Box"][1] == "3", "folder types 2 (uploads) and 3 (drop box)")
+check(len(entries[0]) == 5, "410 has 1.1 created/modified fields")
+guest.send("LIST", "/../../etc")
+check(guest.expect(520) is not None, "path traversal gives 520")
+guest.send("FOLDER", "/Top")
+check(guest.expect(516) is not None, "guest can't create folders outside Uploads")
+guest.send("FOLDER", "/Uploads/Stuff")
+guest.send("LIST", "/Uploads")
+entries, done = guest.collect(410, 411)
+check(any(e[0] == "/Uploads/Stuff" for e in entries), "guest can create folder inside Uploads")
+check(int(done[1]) > 0, "411 reports free space where guest can upload")
+guest.send("LIST", "/")
+_, done = guest.collect(410, 411)
+check(done[1] == "0", "411 reports 0 free space where guest can't upload")
+
+small = os.urandom(200_000)
+r = upload(guest, "/Uploads/small.bin", small)
+check(r[0] == 400 and r[1][1] == "0", "PUT small file gives 400 at offset 0")
+guest.send("STAT", "/Uploads/small.bin")
+st = guest.expect(402)
+check(st is not None and st[2] == str(len(small)) and st[5] == wired_checksum(small), "uploaded file has right size and checksum")
+r = upload(guest, "/Uploads/small.bin", small)
+check(r[0] == 521, "PUT onto existing file gives 521")
+r = upload(guest, "/notallowed.bin", small)
+check(r[0] == 516, "guest PUT outside Uploads gives 516")
+
+_, data = download(guest, "/Uploads/small.bin")
+check(data == small, "GET returns identical bytes")
+ready, data = download(guest, "/Uploads/small.bin", 150_000)
+check(ready[1] == "150000" and data == small[150_000:], "GET with offset resumes correctly")
+
+print("Resumed upload")
+big = os.urandom(3_000_000)
+upload(guest, "/Uploads/big.bin", big, stop_after=1_500_000)
+time.sleep(0.5)
+guest.send("LIST", "/Uploads")
+entries, _ = guest.collect(410, 411)
+check(any(e[0] == "/Uploads/big.bin.WiredTransfer" for e in entries), "interrupted upload leaves .WiredTransfer file")
+r = upload(guest, "/Uploads/big.bin", big)
+check(r[0] == 400 and int(r[1][1]) >= 1_048_576, f"resumed PUT starts at offset {r[1][1] if r[0] == 400 else '?'}")
+guest.send("STAT", "/Uploads/big.bin")
+st = guest.expect(402)
+check(st is not None and st[2] == str(len(big)), "resumed upload completes with full size")
+_, data = download(admin, "/Uploads/big.bin")
+check(data == big, "resumed upload content is intact")
+other = os.urandom(3_000_000)
+upload(guest, "/Uploads/mismatch.bin", other, stop_after=1_200_000)
+time.sleep(0.5)
+guest.send("PUT", "/Uploads/mismatch.bin", len(big), wired_checksum(big))
+check(guest.expect(522) is not None, "resume with different content gives 522 Checksum Mismatch")
+
+print("Drop box")
+upload(guest, "/Drop Box/secret.txt", b"for admins only")
+guest.send("LIST", "/Drop Box")
+entries, _ = guest.collect(410, 411)
+check(entries == [], "guest sees empty drop box listing")
+admin.send("LIST", "/Drop Box")
+entries, _ = admin.collect(410, 411)
+check([e[0] for e in entries] == ["/Drop Box/secret.txt"], "admin sees drop box contents")
+guest.send("GET", "/Drop Box/secret.txt", 0)
+check(guest.expect(516) is not None, "guest can't download from drop box")
+
+print("Search / move / comment / type / delete")
+guest.send("SEARCH", "SMALL")
+results, done = guest.collect(420, 421)
+check([r[0] for r in results] == ["/Uploads/small.bin"] and done == ["Done"], "SEARCH is case-insensitive")
+guest.send("SEARCH", "secret")
+results, _ = guest.collect(420, 421)
+check(results == [], "SEARCH hides drop box contents from guest")
+guest.send("MOVE", "/Uploads/small.bin", "/Uploads/x.bin")
+check(guest.expect(516) is not None, "guest MOVE gives 516")
+admin.send("COMMENT", "/Uploads/small.bin", "a fine file")
+admin.send("MOVE", "/Uploads/small.bin", "/Uploads/Stuff/renamed.bin")
+admin.send("STAT", "/Uploads/Stuff/renamed.bin")
+st = admin.expect(402)
+check(st is not None and st[6] == "a fine file", "MOVE works and carries the comment")
+admin.send("MOVE", "/Uploads/Stuff/renamed.bin", "/Uploads/Stuff/RENAMED.bin")
+admin.send("STAT", "/Uploads/Stuff/RENAMED.bin")
+check(admin.expect(402) is not None, "case-only rename works")
+admin.send("FOLDER", "/Public")
+admin.send("TYPE", "/Public", 2)
+admin.send("STAT", "/Public")
+st = admin.expect(402)
+check(st is not None and st[1] == "2", "TYPE sets folder type")
+admin.send("DELETE", "/Uploads/Stuff")
+time.sleep(0.3)
+admin.send("STAT", "/Uploads/Stuff")
+check(admin.expect(520) is not None, "DELETE is recursive")
+
+print("Queue")
+admin.drain(); guest.drain()
+admin.send("GET", "/Uploads/big.bin", 0)
+first = admin.expect(400)
+guest.send("GET", "/Uploads/big.bin", 0)
+q = guest.expect(401)
+check(q == ["/Uploads/big.bin", "1"], "second download waits in queue at position 1")
+s = transfer_socket(first[2])
+while s.recv(65536):
+    pass
+s.close()
+r = guest.expect(400, timeout=10)
+check(r is not None, "queued download gets 400 when the slot frees up")
+s = transfer_socket(r[2]); s.close()
+
+print("Accounts")
+admin.drain(); guest.drain()
+guest.send("USERS")
+check(guest.expect(516) is not None, "guest USERS gives 516")
+admin.send("CREATEGROUP", "friends", *([1] * 17 + [0] * 5 + [1]))
+admin.send("CREATEUSER", "alice", sha1("pw"), "", 1, 0, 1)
+admin.send("USERS")
+users, _ = admin.collect(610, 611)
+check({u[0] for u in users} == {"admin", "guest", "alice"}, "USERS lists accounts")
+admin.send("GROUPS")
+groups, _ = admin.collect(620, 621)
+check([g[0] for g in groups] == ["friends"], "GROUPS lists groups")
+admin.send("READUSER", "alice")
+u = admin.expect(600)
+check(u is not None and u[1] == sha1("pw") and len(u) == 26 and u[3] == "1" and u[5] == "1",
+      "READUSER returns partial privileges padded to 23")
+admin.send("CREATEUSER", "alice", "", "", 1)
+check(admin.expect(514) is not None, "duplicate CREATEUSER gives 514")
+alice = Conn("alice", "pw", nick="Alice")
+check(alice.id is not None, "new account can log in")
+admin.drain()
+admin.send("EDITUSER", "alice", sha1("pw"), "friends", *([0] * 23))
+p = alice.expect(602)
+check(p is not None and p[1] == "1", "editing account pushes new 602 to logged-in user (group privileges)")
+admin.send("READGROUP", "friends")
+g = admin.expect(601)
+check(g is not None and g[0] == "friends" and len(g) == 24, "READGROUP returns group")
+admin.send("DELETEUSER", "nobody")
+check(admin.expect(513) is not None, "DELETEUSER unknown gives 513")
+
+print("Kick / ban")
+admin.drain(); guest.drain(); alice.drain()
+guest.send("KICK", alice.id, "go")
+check(guest.expect(516) is not None, "guest KICK gives 516")
+alice.send("KICK", admin.id, "revolt")
+check(alice.expect(515) is not None, "kicking a cannot-be-kicked admin gives 515")
+admin.send("KICK", alice.id, "bye")
+k = guest.expect(306)
+check(k == [str(alice.id), str(admin.id), "bye"], "KICK broadcasts 306")
+check(alice.recv(2) is not None and alice.recv(2) is None, "kicked client is disconnected")
+admin.send("BAN", guest.id, "banned!")
+check(admin.expect(307) == [str(guest.id), str(admin.id), "banned!"], "BAN broadcasts 307")
+time.sleep(0.3)
+again = Conn(expect_login=False)
+check(again.server_info is None and getattr(again, "last_skipped", (0,))[0] == 511, "banned IP gets 511 on HELLO")
+again.close()
+
+admin.close()
+print()
+print("All checks passed" if failures == 0 else f"{failures} check(s) FAILED")
+sys.exit(1 if failures else 0)

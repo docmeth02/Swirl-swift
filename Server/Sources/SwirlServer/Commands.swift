@@ -1,0 +1,614 @@
+import Foundation
+import NIOCore
+import NIOSSL
+
+/// Command handling (RFC 2 §6). Runs on the server's event loop.
+extension WiredServer {
+    /// Commands allowed before a successful login.
+    private static let preLoginCommands: Set<String> = [
+        "HELLO", "NICK", "ICON", "STATUS", "CLIENT", "USER", "PASS", "PING", "BANNER",
+    ]
+
+    private static let knownCommands: Set<String> = [
+        "BAN", "BANNER", "BROADCAST", "CLEARNEWS", "CLIENT", "COMMENT", "CREATEUSER", "CREATEGROUP",
+        "DECLINE", "DELETE", "DELETEUSER", "DELETEGROUP", "EDITUSER", "EDITGROUP", "FOLDER", "GET",
+        "GROUPS", "HELLO", "ICON", "INFO", "INVITE", "JOIN", "KICK", "LEAVE", "LIST", "ME", "MOVE",
+        "MSG", "NEWS", "NICK", "PASS", "PING", "POST", "PRIVCHAT", "PRIVILEGES", "PUT", "READUSER",
+        "READGROUP", "SAY", "SEARCH", "STAT", "STATUS", "TOPIC", "TRANSFER", "TYPE", "USER", "USERS", "WHO",
+    ]
+
+    func handle(_ command: Command, from client: Client) {
+        // RFC 2 §6.2.32: PING must not affect the idle time.
+        if command.name != "PING" { touch(client) }
+
+        guard Self.knownCommands.contains(command.name) else {
+            client.sendError(.commandNotRecognized)
+            return
+        }
+        guard client.loggedIn || Self.preLoginCommands.contains(command.name) else {
+            client.sendError(.permissionDenied)
+            return
+        }
+        do {
+            try dispatch(command, client)
+        } catch let error as WiredError {
+            client.sendError(error.message)
+        } catch {
+            Log.info("\(command.name) from \(client.nick) failed: \(error)")
+            client.sendError(.commandFailed)
+        }
+    }
+
+    private func dispatch(_ cmd: Command, _ c: Client) throws {
+        switch cmd.name {
+        // Login & session
+        case "HELLO": hello(c)
+        case "NICK": try nick(cmd, c)
+        case "ICON": icon(cmd, c)
+        case "STATUS": status(cmd, c)
+        case "CLIENT": c.clientVersion = cmd[0]
+        case "USER": c.login = cmd[0]
+        case "PASS": pass(cmd, c)
+        case "PING": c.send(.pingReply, ["Pong"])
+        case "BANNER": c.send(.serverBanner, [bannerBase64])
+        case "PRIVILEGES": c.send(.privilegesSpecification, c.privileges.fields)
+
+        // Chat & messaging
+        case "WHO": try who(cmd, c)
+        case "SAY": try say(cmd, c, action: false)
+        case "ME": try say(cmd, c, action: true)
+        case "MSG": try msg(cmd, c)
+        case "BROADCAST": try broadcast(cmd, c)
+        case "TOPIC": try topic(cmd, c)
+        case "PRIVCHAT": privchat(c)
+        case "INVITE": try invite(cmd, c)
+        case "JOIN": try join(cmd, c)
+        case "DECLINE": try decline(cmd, c)
+        case "LEAVE": try leave(cmd, c)
+        case "INFO": try info(cmd, c)
+        case "KICK": try kick(cmd, c, ban: false)
+        case "BAN": try kick(cmd, c, ban: true)
+
+        // News
+        case "NEWS": newsList(c)
+        case "POST": try post(cmd, c)
+        case "CLEARNEWS": try require(c, .clearNews); news.clear()
+
+        // Files
+        case "LIST": try list(cmd, c)
+        case "STAT": try stat(cmd, c)
+        case "SEARCH": search(cmd, c)
+        case "FOLDER": try folder(cmd, c)
+        case "DELETE": try delete(cmd, c)
+        case "MOVE": try move(cmd, c)
+        case "TYPE": try setType(cmd, c)
+        case "COMMENT": try comment(cmd, c)
+        case "GET": try get(cmd, c)
+        case "PUT": try put(cmd, c)
+        case "TRANSFER": break // only meaningful on the transfer port
+
+        // Accounts
+        case "CREATEUSER": try createUser(cmd, c)
+        case "CREATEGROUP": try createGroup(cmd, c)
+        case "EDITUSER": try editUser(cmd, c)
+        case "EDITGROUP": try editGroup(cmd, c)
+        case "DELETEUSER": try deleteUser(cmd, c)
+        case "DELETEGROUP": try deleteGroup(cmd, c)
+        case "READUSER": try readUser(cmd, c)
+        case "READGROUP": try readGroup(cmd, c)
+        case "USERS": try listUsers(c)
+        case "GROUPS": try listGroups(c)
+
+        default: c.sendError(.commandNotImplemented)
+        }
+    }
+
+    // MARK: Helpers
+
+    private func require(_ c: Client, _ key: Privileges.Key) throws {
+        guard c.privileges.has(key) else { throw WiredError(.permissionDenied) }
+    }
+
+    private func id(_ cmd: Command, _ index: Int) throws -> UInt32 {
+        guard let v = cmd.id(index) else { throw WiredError(.syntaxError) }
+        return v
+    }
+
+    private func loggedInClient(_ id: UInt32) throws -> Client {
+        guard let target = clients[id], target.loggedIn else { throw WiredError(.clientNotFound) }
+        return target
+    }
+
+    /// A chat the client is in.
+    private func memberChat(_ id: UInt32, _ c: Client) throws -> Chat {
+        guard let chat = chats[id], chat.contains(c) else { throw WiredError(.permissionDenied) }
+        return chat
+    }
+
+    // MARK: Login & session
+
+    private func hello(_ c: Client) {
+        if isBanned(c.ip) {
+            c.sendError(.banned)
+            closeAfterFlush(c.channel)
+            return
+        }
+        c.saidHello = true
+        c.send(.serverInfo, [appVersion, Wired.protocolVersion, config.name, config.description,
+                             WiredDate.string(startTime), String(filesCount), String(filesSize)])
+        c.channel.nioSSL_tlsVersion().whenSuccess { version in
+            switch version {
+            case .tlsv1: c.cipherName = "TLSv1"
+            case .tlsv11: c.cipherName = "TLSv1.1"
+            case .tlsv12: c.cipherName = "TLSv1.2"
+            case .tlsv13: c.cipherName = "TLSv1.3"
+            default: c.cipherName = ""
+            }
+        }
+    }
+
+    private func nick(_ cmd: Command, _ c: Client) throws {
+        let new = cmd[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !new.isEmpty else { throw WiredError(.syntaxError) }
+        guard new != c.nick else { return }
+        c.nick = new
+        if c.loggedIn { broadcastToAll(.statusChange, c.statusFields) }
+    }
+
+    private func icon(_ cmd: Command, _ c: Client) {
+        c.icon = Int(cmd[0]) ?? 0
+        var imageChanged = false
+        if cmd.fields.count > 1, cmd[1] != c.image {
+            c.image = cmd[1]
+            imageChanged = true
+        }
+        guard c.loggedIn else { return }
+        broadcastToAll(.statusChange, c.statusFields)
+        if imageChanged { broadcastToAll(.clientImageChange, [String(c.id), c.image]) }
+    }
+
+    private func status(_ cmd: Command, _ c: Client) {
+        c.status = cmd[0]
+        if c.loggedIn { broadcastToAll(.statusChange, c.statusFields) }
+    }
+
+    private func pass(_ cmd: Command, _ c: Client) {
+        guard !c.loggedIn else { return }
+        if isBanned(c.ip) {
+            c.sendError(.banned)
+            closeAfterFlush(c.channel)
+            return
+        }
+        if c.login.isEmpty { c.login = "guest" }
+        guard let account = accounts.authenticate(login: c.login, password: cmd[0]) else {
+            Log.info("Login as \"\(c.login)\" from \(c.ip) failed")
+            c.sendError(.loginFailed)
+            return
+        }
+
+        c.account = account
+        c.privileges = accounts.effectivePrivileges(for: account)
+        c.loggedIn = true
+        c.loginTime = Date()
+        c.lastActive = Date()
+        if c.nick.isEmpty { c.nick = c.login }
+
+        c.send(.loginSucceeded, [String(c.id)])
+        publicChat.broadcast(.clientJoin, c.userListFields(chat: Wired.publicChat))
+        publicChat.members.append(c)
+        if let topic = publicChat.topic { c.send(.chatTopic, topic.fields(chat: Wired.publicChat)) }
+
+        Log.info("\(c.nick) (\(c.login)) logged in from \(c.ip) using \(c.clientVersion.isEmpty ? "an unknown client" : c.clientVersion)")
+    }
+
+    func closeAfterFlush(_ channel: Channel) {
+        channel.writeAndFlush(channel.allocator.buffer(capacity: 0)).whenComplete { _ in
+            channel.close(promise: nil)
+        }
+    }
+
+    // MARK: Chat & messaging
+
+    private func who(_ cmd: Command, _ c: Client) throws {
+        let chatID = try id(cmd, 0)
+        let chat = try memberChat(chatID, c)
+        // Join order, oldest first, so it matches how 302 joins append.
+        for member in chat.members { c.send(.userList, member.userListFields(chat: chatID)) }
+        c.send(.userListDone, [String(chatID)])
+    }
+
+    private func say(_ cmd: Command, _ c: Client, action: Bool) throws {
+        let chatID = try id(cmd, 0)
+        let chat = try memberChat(chatID, c)
+        let message = cmd.fields.dropFirst().joined(separator: Wired.fs)
+        guard !message.isEmpty else { return }
+        chat.broadcast(action ? .actionChat : .chat, [String(chatID), String(c.id), message])
+    }
+
+    private func msg(_ cmd: Command, _ c: Client) throws {
+        let target = try loggedInClient(try id(cmd, 0))
+        let message = cmd.fields.dropFirst().joined(separator: Wired.fs)
+        guard !message.isEmpty else { return }
+        target.send(.privateMessage, [String(c.id), message])
+    }
+
+    private func broadcast(_ cmd: Command, _ c: Client) throws {
+        try require(c, .broadcast)
+        let message = cmd.fields.joined(separator: Wired.fs)
+        guard !message.isEmpty else { return }
+        broadcastToAll(.broadcast, [String(c.id), message])
+    }
+
+    private func topic(_ cmd: Command, _ c: Client) throws {
+        let chatID = try id(cmd, 0)
+        let chat = try memberChat(chatID, c)
+        if chatID == Wired.publicChat { try require(c, .changeTopic) }
+        let topic = ChatTopic(nick: c.nick, login: c.login, ip: c.ip, time: Date(), topic: cmd[1])
+        chat.topic = topic
+        chat.broadcast(.chatTopic, topic.fields(chat: chatID))
+    }
+
+    private func privchat(_ c: Client) {
+        // RFC 2 §2.1: private chat ids are random, so they can't be guessed.
+        var chatID: UInt32
+        repeat { chatID = UInt32.random(in: 2...UInt32.max) } while chats[chatID] != nil
+        let chat = Chat(id: chatID)
+        chat.members.append(c)
+        chats[chatID] = chat
+        c.send(.privateChatCreated, [String(chatID)])
+    }
+
+    private func invite(_ cmd: Command, _ c: Client) throws {
+        let target = try loggedInClient(try id(cmd, 0))
+        let chatID = try id(cmd, 1)
+        let chat = try memberChat(chatID, c)
+        guard chatID != Wired.publicChat, !chat.contains(target) else { return }
+        chat.invited.insert(target.id)
+        target.send(.privateChatInvitation, [String(chatID), String(c.id)])
+    }
+
+    private func join(_ cmd: Command, _ c: Client) throws {
+        let chatID = try id(cmd, 0)
+        guard let chat = chats[chatID] else { throw WiredError(.permissionDenied) }
+        guard !chat.contains(c) else { return }
+        guard chat.invited.contains(c.id) else { throw WiredError(.permissionDenied) }
+        chat.invited.remove(c.id)
+        chat.broadcast(.clientJoin, c.userListFields(chat: chatID))
+        chat.members.append(c)
+        if let topic = chat.topic { c.send(.chatTopic, topic.fields(chat: chatID)) }
+    }
+
+    private func decline(_ cmd: Command, _ c: Client) throws {
+        let chatID = try id(cmd, 0)
+        guard let chat = chats[chatID], chat.invited.contains(c.id) else { return }
+        chat.invited.remove(c.id)
+        chat.broadcast(.privateChatDeclined, [String(chatID), String(c.id)])
+    }
+
+    private func leave(_ cmd: Command, _ c: Client) throws {
+        let chatID = try id(cmd, 0)
+        guard chatID != Wired.publicChat, let chat = chats[chatID], chat.contains(c) else { return }
+        chat.remove(c)
+        chat.broadcast(.clientLeave, [String(chatID), String(c.id)])
+        if chat.members.isEmpty { chats[chatID] = nil }
+    }
+
+    private func info(_ cmd: Command, _ c: Client) throws {
+        try require(c, .getUserInfo)
+        let t = try loggedInClient(try id(cmd, 0))
+        let mine = transfers.filter { $0.client === t && $0.state == .running }
+        let downloads = mine.filter { $0.kind == .download }.map(\.infoField).joined(separator: Wired.gs)
+        let uploads = mine.filter { $0.kind == .upload }.map(\.infoField).joined(separator: Wired.gs)
+        c.send(.clientInfo, [
+            String(t.id), Encode.bool(t.idle), Encode.bool(t.admin), String(t.icon), t.nick, t.login,
+            t.ip, t.host, t.clientVersion, t.cipherName, String(t.cipherBits),
+            WiredDate.string(t.loginTime), WiredDate.string(t.lastActive),
+            downloads, uploads, t.status, t.image,
+        ])
+    }
+
+    private func kick(_ cmd: Command, _ c: Client, ban: Bool) throws {
+        try require(c, ban ? .banUsers : .kickUsers)
+        let target = try loggedInClient(try id(cmd, 0))
+        guard !target.privileges.has(.cannotBeKicked) else { throw WiredError(.cannotBeDisconnected) }
+        let message = cmd.fields.dropFirst().joined(separator: Wired.fs)
+
+        broadcastToAll(ban ? .clientBanned : .clientKicked, [String(target.id), String(c.id), message])
+        target.removalAnnounced = true
+        publicChat.remove(target)
+        if ban { bans[target.ip] = Date().addingTimeInterval(TimeInterval(config.banTime)) }
+        closeAfterFlush(target.channel)
+        Log.info("\(c.nick) \(ban ? "banned" : "kicked") \(target.nick) (\(target.ip))\(message.isEmpty ? "" : ": \(message)")")
+    }
+
+    // MARK: News
+
+    private func newsList(_ c: Client) {
+        for post in news.posts { c.send(.news, post.fields) }
+        c.send(.newsDone, ["Done"])
+    }
+
+    private func post(_ cmd: Command, _ c: Client) throws {
+        try require(c, .postNews)
+        let text = cmd.fields.joined(separator: Wired.fs)
+        guard !text.isEmpty else { return }
+        let post = NewsPost(nick: c.nick, date: Date(), post: text)
+        news.add(post)
+        broadcastToAll(.newsPosted, post.fields)
+    }
+
+    // MARK: Files
+
+    private func list(_ cmd: Command, _ c: Client) throws {
+        let (path, url) = try files.resolve(cmd[0])
+        guard files.exists(url).isDirectory else { throw WiredError(.fileNotFound) }
+        let files = self.files
+        let privileges = c.privileges
+        offload({ () -> ([FileEntry], Int64) in
+            let hidden = !privileges.has(.viewDropboxes) && files.isInDropBox(path, includingSelf: true)
+            let entries = hidden ? [] : files.list(path: path)
+            let free = files.canUpload(into: path, privileges: privileges) ? files.freeSpace(at: url) : 0
+            return (entries, free)
+        }) { result in
+            guard case .success(let (entries, free)) = result else { c.sendError(.fileNotFound); return }
+            for e in entries { c.send(.fileListing, e.listingFields) }
+            c.send(.fileListingDone, [path, String(free)])
+        }
+    }
+
+    private func stat(_ cmd: Command, _ c: Client) throws {
+        let (path, url) = try files.resolve(cmd[0])
+        guard files.exists(url).exists else { throw WiredError(.fileNotFound) }
+        if !c.privileges.has(.viewDropboxes) && files.isInDropBox(path, includingSelf: false) {
+            throw WiredError(.fileNotFound)
+        }
+        let files = self.files
+        offload({ () -> (FileEntry, String, String)? in
+            guard let e = files.entry(path: path, url: url) else { return nil }
+            let checksum = e.type == .file ? FileStore.wiredChecksum(of: url) : ""
+            return (e, checksum, files.comment(for: url))
+        }) { result in
+            guard case .success(let value?) = result else { c.sendError(.fileNotFound); return }
+            let (e, checksum, comment) = value
+            c.send(.fileInfo, [e.path, String(e.type.rawValue), String(e.size), WiredDate.string(e.created),
+                               WiredDate.string(e.modified), checksum, comment])
+        }
+    }
+
+    private func search(_ cmd: Command, _ c: Client) {
+        let query = cmd[0]
+        guard !query.isEmpty else {
+            c.send(.searchListingDone, ["Done"])
+            return
+        }
+        let files = self.files
+        let includeDropBoxes = c.privileges.has(.viewDropboxes)
+        offload({ files.search(query, includeDropBoxes: includeDropBoxes) }) { result in
+            if case .success(let entries) = result {
+                for e in entries { c.send(.searchListing, e.listingFields) }
+            }
+            c.send(.searchListingDone, ["Done"])
+        }
+    }
+
+    private func folder(_ cmd: Command, _ c: Client) throws {
+        let (path, url) = try files.resolve(cmd[0])
+        guard path != "/" else { throw WiredError(.fileExists) }
+        let parent = FileStore.parent(of: path)
+        guard files.exists(files.url(for: parent)).isDirectory else { throw WiredError(.fileNotFound) }
+        guard c.privileges.has(.createFolders) || files.canUpload(into: parent, privileges: c.privileges) else {
+            throw WiredError(.permissionDenied)
+        }
+        guard !files.exists(url).exists else { throw WiredError(.fileExists) }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    }
+
+    private func delete(_ cmd: Command, _ c: Client) throws {
+        try require(c, .deleteFiles)
+        let (path, url) = try files.resolve(cmd[0])
+        guard path != "/" else { throw WiredError(.permissionDenied) }
+        guard files.exists(url).exists else { throw WiredError(.fileNotFound) }
+        let files = self.files
+        offload({
+            try FileManager.default.removeItem(at: url)
+            files.removeComment(for: url)
+        }) { [weak self] result in
+            if case .failure(let error) = result {
+                Log.info("DELETE \(path) failed: \(error)")
+                c.sendError(.commandFailed)
+            } else {
+                Log.info("\(c.nick) deleted \(path)")
+                self?.refreshStatistics()
+            }
+        }
+    }
+
+    private func move(_ cmd: Command, _ c: Client) throws {
+        try require(c, .alterFiles)
+        let (fromPath, fromURL) = try files.resolve(cmd[0])
+        let (toPath, toURL) = try files.resolve(cmd[1])
+        guard fromPath != "/", toPath != "/" else { throw WiredError(.permissionDenied) }
+        guard files.exists(fromURL).exists else { throw WiredError(.fileNotFound) }
+        guard files.exists(files.url(for: FileStore.parent(of: toPath))).isDirectory else { throw WiredError(.fileNotFound) }
+        guard !toPath.hasPrefix(fromPath + "/") else { throw WiredError(.permissionDenied) }
+
+        let caseOnlyRename = fromPath != toPath && fromPath.lowercased() == toPath.lowercased()
+        if caseOnlyRename {
+            // On case-insensitive volumes (the macOS default) the destination
+            // "exists" already; go through a temporary name.
+            let temp = fromURL.deletingLastPathComponent().appendingPathComponent(".swirl-rename-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: fromURL, to: temp)
+            try FileManager.default.moveItem(at: temp, to: toURL)
+        } else {
+            guard !files.exists(toURL).exists else { throw WiredError(.fileExists) }
+            try FileManager.default.moveItem(at: fromURL, to: toURL)
+        }
+        files.moveComment(from: fromURL, to: toURL)
+    }
+
+    private func setType(_ cmd: Command, _ c: Client) throws {
+        try require(c, .alterFiles)
+        let (_, url) = try files.resolve(cmd[0])
+        guard files.exists(url).isDirectory else { throw WiredError(.fileNotFound) }
+        guard let n = Int(cmd[1]), let type = FileType(rawValue: n), type != .file else { throw WiredError(.syntaxError) }
+        try files.setFolderType(type, of: url)
+    }
+
+    private func comment(_ cmd: Command, _ c: Client) throws {
+        try require(c, .alterFiles)
+        let (path, url) = try files.resolve(cmd[0])
+        guard path != "/", files.exists(url).exists else { throw WiredError(.fileNotFound) }
+        try files.setComment(cmd.fields.dropFirst().joined(separator: Wired.fs), for: url)
+    }
+
+    // MARK: Transfers
+
+    private func get(_ cmd: Command, _ c: Client) throws {
+        try require(c, .download)
+        let (path, url) = try files.resolve(cmd[0])
+        let (exists, isDir) = files.exists(url)
+        guard exists, !isDir else { throw WiredError(.fileNotFound) }
+        if !c.privileges.has(.viewDropboxes) && files.isInDropBox(path, includingSelf: false) {
+            throw WiredError(.permissionDenied)
+        }
+        let limit = c.privileges[.downloadLimit]
+        if limit > 0 && transferCount(for: c, kind: .download) >= limit { throw WiredError(.queueLimitExceeded) }
+        if transfers.contains(where: { $0.client === c && $0.kind == .download && $0.path == path }) { return }
+
+        let size = FileStore.size(of: url)
+        let offset = min(max(cmd.int64(1) ?? 0, 0), size)
+        enqueue(Transfer(kind: .download, client: c, path: path, url: url, finalURL: nil,
+                         size: size, offset: offset, speedLimit: c.privileges[.downloadSpeed]))
+    }
+
+    private func put(_ cmd: Command, _ c: Client) throws {
+        guard c.privileges.has(.upload) || c.privileges.has(.uploadAnywhere) else { throw WiredError(.permissionDenied) }
+        let (path, url) = try files.resolve(cmd[0])
+        guard path != "/", let size = cmd.int64(1), size >= 0 else { throw WiredError(.syntaxError) }
+        let parent = FileStore.parent(of: path)
+        guard files.exists(files.url(for: parent)).isDirectory else { throw WiredError(.fileNotFound) }
+        guard files.canUpload(into: parent, privileges: c.privileges) else { throw WiredError(.permissionDenied) }
+        guard !files.exists(url).exists else { throw WiredError(.fileExists) }
+        let limit = c.privileges[.uploadLimit]
+        if limit > 0 && transferCount(for: c, kind: .upload) >= limit { throw WiredError(.queueLimitExceeded) }
+        guard !transfers.contains(where: { $0.kind == .upload && $0.finalURL == url }) else { throw WiredError(.fileExists) }
+
+        let partial = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + Wired.partialSuffix)
+        let clientChecksum = cmd[2].lowercased()
+        let speed = c.privileges[.uploadSpeed]
+
+        offload({ () -> Int64? in
+            // Resume only when the partial file covers the whole checksummed
+            // first megabyte; anything smaller is simply restarted.
+            let partialSize = FileStore.size(of: partial)
+            guard FileManager.default.fileExists(atPath: partial.path),
+                  partialSize >= Int64(Wired.checksumLength), partialSize <= size else { return 0 }
+            return FileStore.wiredChecksum(of: partial) == clientChecksum ? partialSize : nil
+        }) { [weak self] result in
+            guard let self, self.clients[c.id] === c else { return }
+            switch result {
+            case .success(let offset?):
+                self.enqueue(Transfer(kind: .upload, client: c, path: path, url: partial, finalURL: url,
+                                      size: size, offset: offset, speedLimit: speed))
+            case .success(nil):
+                c.sendError(.checksumMismatch)
+            case .failure:
+                c.sendError(.commandFailed)
+            }
+        }
+    }
+
+    // MARK: Accounts
+
+    /// Without "elevate-privileges", an admin can't hand out privileges they don't have.
+    private func checkElevation(_ c: Client, _ privileges: Privileges) throws {
+        if !c.privileges.has(.elevatePrivileges) && !c.privileges.covers(privileges) {
+            throw WiredError(.permissionDenied)
+        }
+    }
+
+    private func createUser(_ cmd: Command, _ c: Client) throws {
+        try require(c, .createAccounts)
+        let name = cmd[0]
+        guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
+        let group = cmd[2]
+        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let privileges = Privileges(fields: cmd.fields.dropFirst(3))
+        try checkElevation(c, privileges)
+        try accounts.createUser(UserAccount(name: name, password: AccountStore.normalizePassword(cmd[1]),
+                                            group: group, privileges: privileges))
+        Log.info("\(c.nick) created user account \"\(name)\"")
+    }
+
+    private func createGroup(_ cmd: Command, _ c: Client) throws {
+        try require(c, .createAccounts)
+        let name = cmd[0]
+        guard AccountStore.validName(name) else { throw WiredError(.syntaxError) }
+        let privileges = Privileges(fields: cmd.fields.dropFirst(1))
+        try checkElevation(c, privileges)
+        try accounts.createGroup(GroupAccount(name: name, privileges: privileges))
+        Log.info("\(c.nick) created group account \"\(name)\"")
+    }
+
+    private func editUser(_ cmd: Command, _ c: Client) throws {
+        try require(c, .editAccounts)
+        let name = cmd[0]
+        guard let existing = accounts.user(name) else { throw WiredError(.accountNotFound) }
+        let group = cmd[2]
+        if !group.isEmpty && accounts.group(group) == nil { throw WiredError(.accountNotFound) }
+        let privileges = Privileges(fields: cmd.fields.dropFirst(3))
+        try checkElevation(c, privileges)
+        let password = cmd[1] == existing.password ? existing.password : AccountStore.normalizePassword(cmd[1])
+        try accounts.editUser(UserAccount(name: name, password: password, group: group, privileges: privileges))
+        refreshPrivileges { $0.name == name }
+    }
+
+    private func editGroup(_ cmd: Command, _ c: Client) throws {
+        try require(c, .editAccounts)
+        let name = cmd[0]
+        guard accounts.group(name) != nil else { throw WiredError(.accountNotFound) }
+        let privileges = Privileges(fields: cmd.fields.dropFirst(1))
+        try checkElevation(c, privileges)
+        try accounts.editGroup(GroupAccount(name: name, privileges: privileges))
+        refreshPrivileges { $0.group == name }
+    }
+
+    private func deleteUser(_ cmd: Command, _ c: Client) throws {
+        try require(c, .deleteAccounts)
+        try accounts.deleteUser(cmd[0])
+        Log.info("\(c.nick) deleted user account \"\(cmd[0])\"")
+    }
+
+    private func deleteGroup(_ cmd: Command, _ c: Client) throws {
+        try require(c, .deleteAccounts)
+        let name = cmd[0]
+        let members = Set(accounts.users.filter { $0.group == name }.map(\.name))
+        try accounts.deleteGroup(name)
+        refreshPrivileges { members.contains($0.name) }
+        Log.info("\(c.nick) deleted group account \"\(name)\"")
+    }
+
+    private func readUser(_ cmd: Command, _ c: Client) throws {
+        try require(c, .editAccounts)
+        guard let u = accounts.user(cmd[0]) else { throw WiredError(.accountNotFound) }
+        c.send(.userSpecification, [u.name, u.password, u.group] + u.privileges.fields)
+    }
+
+    private func readGroup(_ cmd: Command, _ c: Client) throws {
+        try require(c, .editAccounts)
+        guard let g = accounts.group(cmd[0]) else { throw WiredError(.accountNotFound) }
+        c.send(.groupSpecification, [g.name] + g.privileges.fields)
+    }
+
+    private func listUsers(_ c: Client) throws {
+        try require(c, .editAccounts)
+        for u in accounts.users { c.send(.userListing, [u.name]) }
+        c.send(.userListingDone, ["Done"])
+    }
+
+    private func listGroups(_ c: Client) throws {
+        try require(c, .editAccounts)
+        for g in accounts.groups { c.send(.groupListing, [g.name]) }
+        c.send(.groupListingDone, ["Done"])
+    }
+}

@@ -1,0 +1,89 @@
+# Swirl
+
+A native Mac client for Wired 1.1 servers (Zanka Software RFC 2), written in
+Swift and SwiftUI. It works with Swirl Server in `../Server` and with classic
+Wired 1.x servers.
+
+## What it does
+
+- **Chat**: public chat with topic, `/me` actions, clickable links, and a user
+  list showing icons, status, idle and admin users
+- **Private chats**: start one from a user's context menu, invite more people,
+  and accept or decline invitations
+- **Private messages**: a conversation per user, with unread badges
+- **News**: read, post and (with permission) clear
+- **Files**: browse, sort, search, download (folders included), upload by
+  button or drag and drop, new folder, rename, delete, and Get Info with
+  comments and folder types
+- **Transfers**: queue position, progress, speed and time left. Interrupted
+  downloads resume automatically when you download the same file again.
+- **Administration**: user info, kick and ban, broadcast, and a full account
+  editor for users, groups and every privilege
+- Multiple servers at once: each window is its own connection (⌘N)
+- Settings (⌘,) for nick, status, icon image and downloads folder; changes apply
+  to open connections immediately
+
+## Build and run
+
+Needs macOS 13 or newer and Xcode 15 or newer.
+
+```sh
+cd Client
+swift run Swirl                # quick run from the terminal
+Scripts/make-app.sh            # or build a proper Swirl.app
+open Swirl.app
+```
+
+Or open `Package.swift` in Xcode, pick the **Swirl** scheme, and press ⌘R.
+
+To try it against your own server: start `swirl` in `../Server`, then connect
+to `localhost` as `admin` with the password it printed (or as `guest` with no
+password).
+
+## Chat commands
+
+| Command | Does |
+| --- | --- |
+| `/me waves` | action message |
+| `/topic text` | set the chat topic |
+| `/nick name`, `/status text` | change nick or status (saved to Settings) |
+| `/broadcast text` | message everyone (needs the privilege) |
+| `/clear` | clear the transcript |
+| `//text` | send text starting with "/" |
+
+## Layout
+
+```
+Sources/SwirlKit/   protocol engine, no UI: builds and tests on any platform
+  Wire.swift          framing, checksums, paths
+  Connection.swift    TLS control and transfer connections (SwiftNIO + NIOSSL)
+  Session.swift       all session state and commands
+  Models.swift        users, chats, files, transfers, privileges, accounts
+Sources/Swirl/      the SwiftUI app
+Tests/SwirlKitTests/ integration tests against a live server
+```
+
+`WiredSession` holds the whole client state as plain structs and calls
+`onChange` on the main queue. The app's `SessionModel` forwards that to SwiftUI,
+so views just read `model.session`.
+
+## Tests
+
+The SwirlKit tests log in to a real server, two clients at a time, and check
+chat, private chats, messages, news, info, kick, accounts, uploads, recursive
+folder downloads, search and resumed downloads:
+
+```sh
+SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> swift test
+```
+
+Without those variables the tests are skipped.
+
+## Notes
+
+- Wired servers use self-signed certificates, so Swirl doesn't verify them.
+  The connection is encrypted but the server's identity isn't checked.
+- Passwords aren't remembered between launches. The address and login are.
+- Wired 1.1 errors don't say which command they belong to, so Swirl matches
+  each error to the last command it sent (for example "Upload /x: File or
+  Directory Exists").

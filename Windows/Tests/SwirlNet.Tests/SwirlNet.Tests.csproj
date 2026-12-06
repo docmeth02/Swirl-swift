@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Integration tests for SwirlNet against a running Wired 1.1 server.
+    Not part of Swirl.sln (VS 2019 can't load .NET 8 projects); run with:
+      dotnet run (in Tests/SwirlNet.Tests), passing the address and admin password
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\SwirlNet\SwirlNet.csproj" />
+  </ItemGroup>
+
+</Project>

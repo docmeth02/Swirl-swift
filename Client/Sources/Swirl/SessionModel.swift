@@ -1,0 +1,272 @@
+#if canImport(SwiftUI)
+import AppKit
+import SwiftUI
+import SwirlKit
+
+enum SidebarItem: Hashable {
+    case chat(UInt32)
+    case messages
+    case news
+    case files
+    case transfers
+    case accounts
+}
+
+struct AlertMessage: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
+}
+
+struct UserInfoItem: Identifiable {
+    let id = UUID()
+    let info: UserInfo
+}
+
+/// Settings shared by every window, stored in UserDefaults.
+enum Preferences {
+    static let nickKey = "nick"
+    static let statusKey = "status"
+    static let iconKey = "iconImage"
+    static let downloadsKey = "downloadsPath"
+
+    static var defaultNick: String {
+        let full = NSFullUserName()
+        return full.isEmpty ? "Swirl User" : full
+    }
+
+    static var nick: String {
+        let v = UserDefaults.standard.string(forKey: nickKey) ?? ""
+        return v.isEmpty ? defaultNick : v
+    }
+
+    static var status: String { UserDefaults.standard.string(forKey: statusKey) ?? "" }
+
+    static var image: Data? {
+        let d = UserDefaults.standard.data(forKey: iconKey)
+        return (d?.isEmpty ?? true) ? nil : d
+    }
+
+    static var defaultDownloads: URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+    }
+
+    static var downloadsFolder: URL {
+        let path = UserDefaults.standard.string(forKey: downloadsKey) ?? ""
+        return path.isEmpty ? defaultDownloads : URL(fileURLWithPath: path)
+    }
+}
+
+/// Wraps a WiredSession for SwiftUI. Everything happens on the main queue.
+final class SessionModel: ObservableObject {
+    let session: WiredSession
+
+    @Published var selection: SidebarItem? = .chat(1)
+    @Published var selectedConversation: UInt32?
+    @Published var alert: AlertMessage?
+    @Published var invitation: Invitation?
+    @Published var userInfo: UserInfoItem?
+
+    private var defaultsObserver: NSObjectProtocol?
+
+    init() {
+        session = WiredSession(
+            identity: .init(nick: Preferences.nick, status: Preferences.status, icon: 0, image: Preferences.image),
+            downloadsFolder: Preferences.downloadsFolder
+        )
+        session.onChange = { [weak self] in self?.objectWillChange.send() }
+        session.onEvent = { [weak self] event in self?.handle(event) }
+        // Settings edits apply to open connections straight away.
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.applyPreferences() }
+    }
+
+    deinit {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    }
+
+    private func applyPreferences() {
+        session.downloadsFolder = Preferences.downloadsFolder
+        let nick = Preferences.nick, status = Preferences.status, image = Preferences.image
+        if nick != session.identity.nick { session.setNick(nick) }
+        if status != session.identity.status { session.setStatus(status) }
+        if image != session.identity.image { session.setImage(image) }
+    }
+
+    func connect(address: String, login: String, password: String, completion: @escaping (Bool) -> Void) {
+        session.identity = .init(nick: Preferences.nick, status: Preferences.status, icon: 0, image: Preferences.image)
+        session.downloadsFolder = Preferences.downloadsFolder
+        session.connect(address: address, login: login, password: password) { [weak self] result in
+            if case .success = result { self?.selection = .chat(1) }
+            completion((try? result.get()) != nil)
+        }
+    }
+
+    private func handle(_ event: SessionEvent) {
+        switch event {
+        case .privateMessage(let from, _, _):
+            if !(selection == .messages && selectedConversation == from) {
+                NSSound(named: "Pop")?.play()
+            }
+        case .broadcast(let nick, let text):
+            alert = AlertMessage(title: "Broadcast from \(nick)", message: text)
+        case .invitation(let invitation):
+            self.invitation = invitation
+        case .error(let text):
+            alert = AlertMessage(title: "Server Error", message: text)
+        case .kicked(let by, let reason, let banned):
+            alert = AlertMessage(title: banned ? "You were banned" : "You were kicked",
+                                 message: "By \(by)" + (reason.isEmpty ? "." : ": \(reason)"))
+        case .disconnected(let reason):
+            if alert == nil {
+                alert = AlertMessage(title: "Disconnected", message: reason ?? "The server closed the connection.")
+            }
+        }
+    }
+
+    // MARK: Actions used by several views
+
+    func openConversation(with userID: UInt32) {
+        session.openConversation(with: userID)
+        selectedConversation = userID
+        selection = .messages
+    }
+
+    func showInfo(_ userID: UInt32) {
+        session.getInfo(userID) { [weak self] info in
+            self?.userInfo = UserInfoItem(info: info)
+        }
+    }
+
+    func accept(_ invitation: Invitation) {
+        session.accept(invitation)
+        self.invitation = nil
+        selection = .chat(invitation.chat)
+    }
+
+    func decline(_ invitation: Invitation) {
+        session.decline(invitation)
+        self.invitation = nil
+    }
+}
+
+// MARK: - Shared helpers
+
+enum Format {
+    static let time: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+
+    static let dateTime: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
+    static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    static func date(_ date: Date?) -> String {
+        date.map { dateTime.string(from: $0) } ?? "—"
+    }
+
+    static func duration(since date: Date?) -> String {
+        guard let date else { return "—" }
+        let f = DateComponentsFormatter()
+        f.unitsStyle = .abbreviated
+        f.maximumUnitCount = 2
+        return f.string(from: date, to: Date()) ?? "—"
+    }
+
+    /// Turns URLs in chat text into clickable links.
+    static func linkified(_ text: String) -> AttributedString {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return AttributedString(text)
+        }
+        let ns = text as NSString
+        var result = AttributedString()
+        var cursor = 0
+        for match in detector.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            guard let url = match.url, match.range.location >= cursor else { continue }
+            if match.range.location > cursor {
+                result += AttributedString(ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            }
+            var link = AttributedString(ns.substring(with: match.range))
+            link.link = url
+            result += link
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length {
+            result += AttributedString(ns.substring(from: cursor))
+        }
+        return result
+    }
+}
+
+/// A user's custom image, or a generic person symbol.
+struct UserIcon: View {
+    let data: Data?
+    var size: CGFloat = 24
+
+    var body: some View {
+        if let data, let image = NSImage(data: data) {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size / 5))
+        } else {
+            Image(systemName: "person.crop.circle.fill")
+                .resizable()
+                .foregroundColor(.secondary)
+                .frame(width: size, height: size)
+        }
+    }
+}
+
+enum IconImage {
+    /// Scales an image file down to the 32×32 PNG Wired clients expect.
+    static func png(from url: URL, side: Int = 32) -> Data? {
+        guard let image = NSImage(contentsOf: url),
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        // Fit, centred, preserving aspect ratio.
+        let s = image.size
+        let scale = CGFloat(side) / max(s.width, s.height, 1)
+        let w = s.width * scale, h = s.height * scale
+        image.draw(in: NSRect(x: (CGFloat(side) - w) / 2, y: (CGFloat(side) - h) / 2, width: w, height: h),
+                   from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+}
+
+extension FileItem {
+    var modifiedSort: Date { modified ?? .distantPast }
+
+    var symbolName: String {
+        switch kind {
+        case .file: return "doc"
+        case .directory: return "folder"
+        case .uploads: return "folder.badge.plus"
+        case .dropBox: return "tray.and.arrow.down"
+        }
+    }
+
+    var sizeText: String {
+        kind.isFolder ? "\(size) item\(size == 1 ? "" : "s")" : Format.bytes(size)
+    }
+}
+#endif

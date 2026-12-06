@@ -1,0 +1,107 @@
+# Swirl for Windows
+
+A Windows client for Wired 1.1 servers (Zanka Software RFC 2), written in C#
+with Windows Forms on .NET Framework 4.8. It connects to Swirl Server in
+`../Server` and to classic Wired 1.x servers, and does everything the Mac
+client in `../Client` does.
+
+## What it does
+
+- **Chat**: topic bar, `/me` actions, clickable links, and a user list with
+  icons, status, idle users (grey) and admins (red)
+- **Private chats**: each one gets its own tab. Start one from a user's
+  right-click menu, invite more people, and accept or decline invitations.
+- **Private messages**: a conversation per user, with unread counts on the tab.
+  The taskbar button flashes when a message arrives while Swirl is in the background.
+- **News**: read, post and (with permission) clear
+- **Files**: browse with Windows' own file icons and type names, sort by
+  column, search, download (folders included) and upload (button, or drag files
+  and folders from Explorer). Also new folder, rename (F2), delete (Del), and
+  Get Info with comments and folder types.
+- **Transfers**: progress bars, queue position, speed and time left.
+  Interrupted downloads resume automatically when you download the same file
+  again.
+- **Administration**: user info, kick and ban, broadcast, and an account
+  editor for users, groups and every privilege
+- Several servers at once: File > New Connection (Ctrl+N) opens another window
+- File > Settings for nick, status, icon picture and downloads folder; changes
+  apply to open connections immediately
+
+## Building in Visual Studio 2019
+
+1. In the Visual Studio Installer, make sure the **.NET desktop development**
+   workload is installed.
+2. Open `Swirl.sln`.
+3. Press **F5**. `SwirlWin` is the startup project. The first build downloads
+   one NuGet package (the .NET Framework 4.8 reference assemblies), so it needs
+   an internet connection once.
+
+The app ends up in `SwirlWin\bin\Debug\net48\Swirl.exe` (or `Release`). Copy
+the whole folder, `Swirl.exe` plus `SwirlNet.dll`, to run it elsewhere. Any
+Windows 10 or 11 PC already has .NET Framework 4.8.
+
+If Visual Studio says *"The SDK 'Microsoft.NET.Sdk' specified could not be
+found"*, install the **.NET Core cross-platform development** workload too (or
+the .NET 5 SDK). The projects use the modern SDK-style format, which needs it.
+
+From a command prompt, `dotnet build Swirl.sln` works as well.
+
+Everything is written in C# 7.3, the default language version Visual Studio
+2019 uses for .NET Framework 4.8 projects. The forms are built in code rather
+than with the designer, so they open as plain code files.
+
+## Chat commands
+
+| Command | Does |
+| --- | --- |
+| `/me waves` | action message |
+| `/topic text` | set the chat topic |
+| `/nick name`, `/status text` | change nick or status (saved to Settings) |
+| `/broadcast text` | message everyone (needs the privilege) |
+| `/clear` | clear the transcript |
+| `//text` | send text starting with "/" |
+
+## Layout
+
+```
+Swirl.sln
+SwirlNet/        protocol engine (.NET Standard 2.0, no UI)
+  Wire.cs          framing, checksums, paths
+  Connection.cs    TLS control and transfer connections (SslStream)
+  Session.cs       all session state, commands and events
+  Models.cs        users, chats, files, transfers, privileges, accounts
+SwirlWin/        the Windows Forms app (.NET Framework 4.8)
+  MainForm.cs      window, menus, tabs, connect screen, notifications
+  ChatPanel.cs     chat transcript, user list, private messages
+  FilesPanel.cs    news, files, transfers
+  AccountsPanel.cs account editor and the info/settings dialogs
+Tests/SwirlNet.Tests/  integration tests (not in the solution)
+```
+
+`WiredSession` raises its events on the UI thread (the window hands it
+`BeginInvoke`), so the panels just subscribe and redraw.
+
+## Tests
+
+`Tests/SwirlNet.Tests` logs in to a real server with two clients and checks
+chat, private chats, messages, news, info, kick, accounts, uploads and
+downloads (folders and resumes too), and search. That's 77 checks. It targets
+.NET 8, which Visual Studio 2019 can't open, so it isn't in the solution. Run
+it with the .NET 8 SDK:
+
+```
+cd Tests\SwirlNet.Tests
+dotnet run -- 127.0.0.1:2000 <admin password>
+```
+
+## Notes
+
+- Wired servers use self-signed certificates, so Swirl doesn't verify them.
+  The connection is encrypted but the server's identity isn't checked. TLS
+  versions are left to Windows, which covers TLS 1.2 and, where Windows still
+  allows it, the TLS 1.0 that classic servers use.
+- Passwords aren't remembered between launches. The address and login are,
+  in `%APPDATA%\Swirl\settings.txt`.
+- Wired 1.1 errors don't say which command they belong to, so Swirl matches
+  each error to the last command it sent (for example "Upload /x: File or
+  Directory Exists").

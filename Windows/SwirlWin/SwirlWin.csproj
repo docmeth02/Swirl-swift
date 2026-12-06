@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Swirl for Windows: a Windows Forms client for Wired 1.1 servers. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <RootNamespace>Swirl.Windows</RootNamespace>
+    <AssemblyName>Swirl</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>1.0.0</Version>
+    <Product>Swirl</Product>
+    <Description>A Wired 1.1 client for Windows</Description>
+    <Copyright>Emily-Elizabeth Howard</Copyright>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Lets the project build without the .NET Framework 4.8 Developer Pack
+         installed (and from the command line on any OS). Harmless in VS 2019. -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\SwirlNet\SwirlNet.csproj" />
+  </ItemGroup>
+
+  <!-- Code-only forms: keep Visual Studio from opening them in the designer. -->
+  <ItemGroup>
+    <Compile Update="**\*.cs" SubType="Code" />
+  </ItemGroup>
+
+</Project>
