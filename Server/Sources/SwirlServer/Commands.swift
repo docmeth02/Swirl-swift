@@ -25,6 +25,9 @@ extension WiredServer {
             client.sendError(.commandNotRecognized)
             return
         }
+        // RFC 2 §3.1: HELLO starts the conversation. Like the original server,
+        // every other command sent before it is ignored, except PING.
+        guard client.saidHello || command.name == "HELLO" || command.name == "PING" else { return }
         guard client.loggedIn || Self.preLoginCommands.contains(command.name) else {
             client.sendError(.permissionDenied)
             return
@@ -46,8 +49,10 @@ extension WiredServer {
         case "NICK": try nick(cmd, c)
         case "ICON": icon(cmd, c)
         case "STATUS": status(cmd, c)
-        case "CLIENT": c.clientVersion = cmd[0]
-        case "USER": c.login = cmd[0]
+        // The login name and client version are fixed once logged in; other
+        // clients are shown them as facts about the session.
+        case "CLIENT": if !c.loggedIn { c.clientVersion = cmd[0] }
+        case "USER": if !c.loggedIn { c.login = cmd[0] }
         case "PASS": pass(cmd, c)
         case "PING": c.send(.pingReply, ["Pong"])
         case "BANNER": c.send(.serverBanner, [bannerBase64])
@@ -128,6 +133,7 @@ extension WiredServer {
     // MARK: Login & session
 
     private func hello(_ c: Client) {
+        guard !c.saidHello else { return }
         if isBanned(c.ip) {
             c.sendError(.banned)
             closeAfterFlush(c.channel)
