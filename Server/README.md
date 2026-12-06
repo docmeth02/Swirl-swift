@@ -59,7 +59,8 @@ swirl passwd <user> <password> [--root <dir>] set a password ("" for none)
 | `banTime` | `900` | Seconds a ban lasts |
 | `newsLimit` | `0` | Max news posts kept (0 = unlimited) |
 | `totalDownloads`, `totalUploads` | `10` | Simultaneous transfers server-wide; the rest queue |
-| `transferTimeout` | `30` | Seconds to connect to the transfer port after a 400 |
+| `loginTimeout` | `30` | Seconds a new connection has to log in before it is closed (0 = no limit) |
+| `transferTimeout` | `30` | Seconds a transfer may wait for its client: to connect to the transfer port after a 400, to send `TRANSFER`, and to send or take more data (0 = no limit). Stalled transfers are looked for every 10 seconds, and a download counts as moving when the client has taken a whole 64 KiB chunk, so a client slower than about 2 KiB/s is cut off at the default. |
 | `showDotFiles` | `false` | List files starting with "." |
 | `bonjour` | `true` | Advertise on the local network |
 
@@ -111,6 +112,13 @@ covering every command. Run it against a fresh server root with
 
 ```sh
 python3 Tests/integration_test.py 127.0.0.1 2000 <admin password>
+```
+
+The timeouts are only checked when the test is told what they are. Add
+`"loginTimeout": 3, "transferTimeout": 3` to `swirl.json` and pass both numbers:
+
+```sh
+python3 Tests/integration_test.py 127.0.0.1 2000 <admin password> 3 3
 ```
 
 ## Code map
