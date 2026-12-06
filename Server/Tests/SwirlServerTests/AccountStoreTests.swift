@@ -56,6 +56,41 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.groups.first?.privileges, privileges)
     }
 
+    /// The original server, from 1.3, has a folder after the privileges, and
+    /// writes the field also when it is empty. Older files have no such field.
+    func testTheOriginalServersFilesFieldIsKeptAsItWas() throws {
+        let all = Array(repeating: "1", count: 23).joined(separator: ":")
+        let none = Array(repeating: "0", count: 23).joined(separator: ":")
+        try "alice:abc:friends:\(all):/Uploads/alice\nbob:::\(all):\ncarol:::\(all)\n".write(to: paths.users, atomically: true, encoding: .utf8)
+        try "friends:\(all):/Shared\nothers:\(all):\nold:\(all)\n".write(to: paths.groups, atomically: true, encoding: .utf8)
+        let accounts = try store()
+        XCTAssertEqual(accounts.users.map(\.files), ["/Uploads/alice", "", nil])
+        XCTAssertEqual(accounts.groups.map(\.files), ["/Shared", "", nil])
+        XCTAssertEqual(accounts.user("bob")?.privileges[.changeTopic], 1)
+        // Alice is in a group with a folder, which took the place of her own.
+        XCTAssertEqual(accounts.confinementNotes.count, 1)
+        XCTAssertTrue(accounts.confinementNotes[0].contains("\"friends\"") && accounts.confinementNotes[0].contains("/Shared"))
+
+        try accounts.editUser(UserAccount(name: "alice", password: "def", group: "friends", privileges: .none))
+        try accounts.editGroup(GroupAccount(name: "friends", privileges: .none))
+        try accounts.deleteGroup("old")
+
+        func lines(_ url: URL) throws -> [String] {
+            try String(contentsOf: url, encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("#") }.map(String.init)
+        }
+        XCTAssertEqual(try lines(paths.users), ["alice:def:friends:\(none):/Uploads/alice", "bob:::\(all):", "carol:::\(all)"])
+        XCTAssertEqual(try lines(paths.groups), ["friends:\(none):/Shared", "others:\(all):"])
+    }
+
+    /// The original server before 1.1 wrote 19 privileges.
+    func testAShortLineHasNoFilesField() throws {
+        try "dave:::\(Array(repeating: "1", count: 19).joined(separator: ":"))\n".write(to: paths.users, atomically: true, encoding: .utf8)
+        let accounts = try store()
+        XCTAssertNil(accounts.user("dave")?.files)
+        XCTAssertEqual(accounts.user("dave")?.privileges[.downloadSpeed], 1)
+        XCTAssertEqual(accounts.user("dave")?.privileges[.changeTopic], 0)
+    }
+
     func testAccountFilesAreReadableByTheOwnerOnly() throws {
         let accounts = try store()
         try accounts.createUser(user("alice"))

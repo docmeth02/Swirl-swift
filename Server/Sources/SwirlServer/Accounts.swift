@@ -7,18 +7,27 @@ public struct UserAccount {
     public var password: String
     public var group: String
     public var privileges: Privileges
+    /// What follows the privileges in the account's line, nil if nothing
+    /// does. The original server, from 1.3, keeps a folder there that the
+    /// account is confined to, and writes the field also when it is empty.
+    /// This server doesn't confine accounts; it keeps the field as it found
+    /// it so that account files carried over don't lose it.
+    public var files: String? = nil
 }
 
 public struct GroupAccount {
     public var name: String
     public var privileges: Privileges
+    /// As for `UserAccount.files`. On the original server a group's field,
+    /// if the line has one, takes the place of its members' own.
+    public var files: String? = nil
 }
 
 /// Stores accounts in the same colon-separated text format the original
 /// wired server used:
 ///
-///     users:   name:password:group:priv0:priv1:...:priv22
-///     groups:  name:priv0:priv1:...:priv22
+///     users:   name:password:group:priv0:priv1:...:priv22[:files]
+///     groups:  name:priv0:priv1:...:priv22[:files]
 public final class AccountStore {
     let usersURL: URL
     let groupsURL: URL
@@ -35,18 +44,37 @@ public final class AccountStore {
             let parts = Self.fields(of: line)
             guard parts.count >= 3, !parts[0].isEmpty else { return nil }
             return UserAccount(name: parts[0], password: parts[1], group: parts[2],
-                               privileges: Privileges(fields: parts.dropFirst(3)))
+                               privileges: Privileges(fields: parts.dropFirst(3)),
+                               files: Self.rest(of: parts, after: 3))
         }
         groups = try Self.lines(groupsURL).compactMap { line in
             let parts = Self.fields(of: line)
             guard parts.count >= 1, !parts[0].isEmpty else { return nil }
-            return GroupAccount(name: parts[0], privileges: Privileges(fields: parts.dropFirst(1)))
+            return GroupAccount(name: parts[0], privileges: Privileges(fields: parts.dropFirst(1)),
+                                files: Self.rest(of: parts, after: 1))
         }
+
         // Files from before they were written for the owner only, or carried
         // over from the original server.
         for url in [usersURL, groupsURL] where FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
+    }
+
+    /// One line for each group and account that the original server confined
+    /// to a folder, which this server doesn't: for the log, when the server starts.
+    var confinementNotes: [String] {
+        var notes: [String] = []
+        for group in groups {
+            guard let files = group.files, !files.isEmpty else { continue }
+            notes.append("Members of the group \"\(group.name)\" were confined to the folder \"\(files)\" on the original server. Here they see all files.")
+        }
+        // A member's own folder counted only if the group's line had no field.
+        for user in users where group(user.group)?.files == nil {
+            guard let files = user.files, !files.isEmpty else { continue }
+            notes.append("The account \"\(user.name)\" was confined to the folder \"\(files)\" on the original server. Here it sees all files.")
+        }
+        return notes
     }
 
     /// The fields of a line. Split at every ":" code point: splitting a String
@@ -56,13 +84,27 @@ public final class AccountStore {
         line.unicodeScalars.split(separator: ":", omittingEmptySubsequences: false).map { String(String.UnicodeScalarView($0)) }
     }
 
+    /// What follows the privileges in a line whose own fields end at
+    /// `count`, nil if the line ends with the privileges or before.
+    private static func rest(of parts: [String], after count: Int) -> String? {
+        let rest = parts.dropFirst(count + Privileges.count)
+        return rest.isEmpty ? nil : rest.joined(separator: ":")
+    }
+
+    /// The line's last field, there only if it was there when the line was read.
+    private static func tail(_ files: String?) -> [String] { files.map { [$0] } ?? [] }
+
     private enum File { case users, groups }
 
     private func write(_ file: File) throws {
         let (url, lines): (URL, [String])
         switch file {
-        case .users: (url, lines) = (usersURL, users.map { ([$0.name, $0.password, $0.group] + $0.privileges.fields).joined(separator: ":") })
-        case .groups: (url, lines) = (groupsURL, groups.map { ([$0.name] + $0.privileges.fields).joined(separator: ":") })
+        case .users: (url, lines) = (usersURL, users.map {
+            ([$0.name, $0.password, $0.group] + $0.privileges.fields + Self.tail($0.files)).joined(separator: ":")
+        })
+        case .groups: (url, lines) = (groupsURL, groups.map {
+            ([$0.name] + $0.privileges.fields + Self.tail($0.files)).joined(separator: ":")
+        })
         }
         try Self.replace(url, with: header + lines.joined(separator: "\n") + "\n")
     }
@@ -157,11 +199,16 @@ public final class AccountStore {
 
     func editUser(_ account: UserAccount) throws {
         guard let i = users.firstIndex(where: { $0.name == account.name }) else { throw WiredError(.accountNotFound) }
+        // The protocol's account has no such field, so an edit can't mean to change it.
+        var account = account
+        account.files = users[i].files
         try update([.users]) { users[i] = account }
     }
 
     func editGroup(_ account: GroupAccount) throws {
         guard let i = groups.firstIndex(where: { $0.name == account.name }) else { throw WiredError(.accountNotFound) }
+        var account = account
+        account.files = groups[i].files
         try update([.groups]) { groups[i] = account }
     }
 
