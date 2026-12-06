@@ -168,16 +168,16 @@ public final class WiredServer {
         return client
     }
 
+    /// Ends a client's session. Safe to call again for a client that is already gone.
     func clientDisconnected(_ client: Client) {
-        guard clients.removeValue(forKey: client.id) != nil else { return }
+        guard clients[client.id] === client else { return }
+        clients[client.id] = nil
 
         for t in transfers where t.client === client { removeTransfer(t) }
 
         for chat in Array(chats.values) where chat.contains(client) {
             chat.remove(client)
-            if !(chat.id == Wired.publicChat && client.removalAnnounced) {
-                chat.broadcast(.clientLeave, [String(chat.id), String(client.id)])
-            }
+            chat.broadcast(.clientLeave, [String(chat.id), String(client.id)])
             if chat.id != Wired.publicChat && chat.members.isEmpty { chats[chat.id] = nil }
         }
         for chat in chats.values { chat.invited.remove(client.id) }
