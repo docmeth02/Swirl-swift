@@ -206,8 +206,12 @@ final class SessionTests: XCTestCase {
         let marker = "news \(UUID().uuidString)"
         on(guest) { guest.postNews(marker) }
         XCTAssertTrue(eventually(admin) { admin.news.last?.text == marker && admin.news.last?.nick == "Guest" })
+        // The reloaded list holds new values, so its last post has another id.
+        let announced = admin.queue.sync { admin.news.last?.id }
         on(admin) { admin.reloadNews() }
-        XCTAssertTrue(eventually(admin) { admin.news.last?.text == marker && admin.news.last?.date != nil })
+        XCTAssertTrue(eventually(admin) {
+            admin.news.last?.id != announced && admin.news.last?.text == marker && admin.news.last?.date != nil
+        })
     }
 
     func testFilesAndTransfers() throws {
