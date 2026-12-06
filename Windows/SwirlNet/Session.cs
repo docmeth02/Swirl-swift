@@ -183,6 +183,7 @@ namespace Swirl.Core
         {
             // A non-null loginCompletion marks "logging in" for the handlers below.
             loginCompletion = completion ?? ((ok, error) => { });
+            passedOverDuringLogin = null;
             StatusChanged?.Invoke();
 
             var conn = new ControlConnection();
@@ -191,7 +192,16 @@ namespace Swirl.Core
             conn.Closed += e => post(() => { if (conn == connection) ConnectionClosed(e); });
             System.Threading.Tasks.Task.Delay(LoginTimeout).ContinueWith(_ => post(() =>
             {
-                if (conn == connection && loginCompletion != null) FailLogin(Host + ":" + Port + " didn't answer.");
+                if (conn != connection || loginCompletion == null) return;
+                if (passedOverDuringLogin != null)
+                {
+                    // Something answered, but not the way a Wired server does. Trying again won't change that.
+                    FailLogin(Host + ":" + Port + " didn't complete the login. It answered: " + passedOverDuringLogin + ".", permanent: true);
+                }
+                else
+                {
+                    FailLogin(Host + ":" + Port + " didn't answer.");
+                }
             }));
             conn.ConnectAsync(Host, Port).ContinueWith(t => post(() =>
             {
@@ -581,13 +591,58 @@ namespace Swirl.Core
             if (loginCompletion != null && connection != null)
             {
                 connection.Send("NICK", string.IsNullOrEmpty(Nick) ? Login : Nick);
-                connection.Send("ICON", Icon.ToString(), Image != null ? Convert.ToBase64String(Image) : "");
-                connection.Send("STATUS", StatusText);
+                if (ServerSupportsWired11)
+                {
+                    connection.Send("ICON", Icon.ToString(), Image != null ? Convert.ToBase64String(Image) : "");
+                    connection.Send("STATUS", StatusText);
+                }
+                else
+                {
+                    connection.Send("ICON", Icon.ToString());
+                }
                 connection.Send("CLIENT", ClientVersion);
                 connection.Send("USER", Login);
                 connection.Send("PASS", string.IsNullOrEmpty(password) ? "" : Wired.Sha1Hex(password));
             }
             StatusChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// The text of the last error that was passed over during this login
+        /// (see <see cref="OnError"/>), for the message if the login never completes.
+        /// </summary>
+        private string passedOverDuringLogin;
+
+        /// <summary>
+        /// Whether the server speaks Wired 1.1. STATUS and BANNER came with it
+        /// (RFC 2 §1.4), and a 1.0 server answers them with 501. So did the image
+        /// in ICON (§6.2.19); the original 1.0 server reads a command in one
+        /// piece of at most 8 KB, which an image would run over.
+        /// A server that names no version is taken to be current.
+        /// </summary>
+        internal bool ServerSupportsWired11
+        {
+            get
+            {
+                var version = (ServerInfo?.ProtocolVersion ?? "").Trim();
+                var parts = version.Split('.');
+                int major = LeadingNumber(parts[0]);
+                if (major < 0) return true;
+                int minor = parts.Length > 1 ? Math.Max(0, LeadingNumber(parts[1])) : 0;
+                return major > 1 || (major == 1 && minor >= 1);
+            }
+        }
+
+        /// <summary>The number a text starts with, or -1 if it starts with none.</summary>
+        private static int LeadingNumber(string text)
+        {
+            int number = 0, digits = 0;
+            while (digits < text.Length && digits < 6 && text[digits] >= '0' && text[digits] <= '9')
+            {
+                number = number * 10 + (text[digits] - '0');
+                digits++;
+            }
+            return digits == 0 ? -1 : number;
         }
 
         private void OnLoginSucceeded(WiredMessage m)
@@ -617,7 +672,8 @@ namespace Swirl.Core
             newsPostedMeanwhile = new List<NewsPost>();
             newsListsUnderWay = 1;
             connection?.Send("NEWS");
-            connection?.Send("BANNER");
+            if (ServerSupportsWired11) connection?.Send("BANNER");
+            else Banner = null;     // not the one of the server this window showed before
             StatusChanged?.Invoke();
             completion?.Invoke(true, null);
         }
@@ -928,6 +984,11 @@ namespace Swirl.Core
             {
                 if (m.Code == 510) FailLogin("Login failed. Check the login and password.", permanent: true);
                 else if (m.Code == 511) FailLogin("You are banned from this server.", permanent: true);
+                // "Not recognized", "not implemented", "syntax error": the server
+                // didn't take one of the commands of the login sequence. That
+                // doesn't decide the login; a 201 or 510 for PASS does. If
+                // neither comes, the login times out with this text.
+                else if (m.Code == 501 || m.Code == 502 || m.Code == 503) passedOverDuringLogin = text;
                 else FailLogin("The server refused the login: " + text + ".", permanent: true);
                 return;
             }
@@ -1151,13 +1212,13 @@ namespace Swirl.Core
         public void SetStatus(string text)
         {
             StatusText = text ?? "";
-            if (Status == ConnectionStatus.Connected) Send("STATUS", "", StatusText);
+            if (Status == ConnectionStatus.Connected && ServerSupportsWired11) Send("STATUS", "", StatusText);
         }
 
         public void SetImage(byte[] png)
         {
             Image = png;
-            if (Status == ConnectionStatus.Connected) Send("ICON", "", Icon.ToString(), png != null ? Convert.ToBase64String(png) : "");
+            if (Status == ConnectionStatus.Connected && ServerSupportsWired11) Send("ICON", "", Icon.ToString(), png != null ? Convert.ToBase64String(png) : "");
         }
 
         // MARK: Users
