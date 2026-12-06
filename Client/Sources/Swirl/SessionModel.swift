@@ -67,6 +67,15 @@ final class SessionModel: ObservableObject {
     @Published var alert: AlertMessage?
     @Published var invitation: Invitation?
     @Published var userInfo: UserInfoItem?
+    /// Set by the Bookmarks menu (or the toolbar) to ask the window for a bookmark name.
+    @Published var addBookmarkRequested = false
+    /// The bookmark the connect screen has selected, if any.
+    @Published var selectedBookmark: UUID?
+
+    /// What the last connection used, for "Add Bookmark".
+    private(set) var lastAddress = ""
+    private(set) var lastLogin = ""
+    private(set) var lastPassword = ""
 
     private var defaultsObserver: NSObjectProtocol?
 
@@ -95,7 +104,22 @@ final class SessionModel: ObservableObject {
         if image != session.identity.image { session.setImage(image) }
     }
 
+    var canConnectHere: Bool {
+        session.status != .connected && session.status != .connecting
+    }
+
+    func connect(to bookmark: Bookmark) {
+        selectedBookmark = bookmark.id
+        UserDefaults.standard.set(bookmark.address, forKey: "lastAddress")
+        UserDefaults.standard.set(bookmark.login, forKey: "lastLogin")
+        connect(address: bookmark.address, login: bookmark.login,
+                password: BookmarkStore.shared.password(for: bookmark.id)) { _ in }
+    }
+
     func connect(address: String, login: String, password: String, completion: @escaping (Bool) -> Void) {
+        lastAddress = address
+        lastLogin = login
+        lastPassword = password
         session.identity = .init(nick: Preferences.nick, status: Preferences.status, icon: 0, image: Preferences.image)
         session.downloadsFolder = Preferences.downloadsFolder
         session.connect(address: address, login: login, password: password) { [weak self] result in

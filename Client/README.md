@@ -19,7 +19,12 @@ Wired 1.x servers.
   downloads resume automatically when you download the same file again.
 - **Administration**: user info, kick and ban, broadcast, and a full account
   editor for users, groups and every privilege
-- Multiple servers at once: each window is its own connection (⌘N)
+- **Bookmarks**: saved servers in a list on the connect screen (double-click to
+  connect, right-click to rename, update or delete) and in a Bookmarks menu
+  (⌘1–⌘9 for the first nine). ⌘D or the ☆ toolbar button bookmarks the server
+  you're on. Passwords go in your Keychain.
+- Multiple servers at once: each window is its own connection (⌘N); a bookmark
+  picked while connected opens in a new window
 - Settings (⌘,) for nick, status, icon image and downloads folder; changes apply
   to open connections immediately
 
@@ -83,7 +88,9 @@ Without those variables the tests are skipped.
 
 - Wired servers use self-signed certificates, so Swirl doesn't verify them.
   The connection is encrypted but the server's identity isn't checked.
-- Passwords aren't remembered between launches. The address and login are.
+- Bookmark passwords are stored in the login keychain as "Swirl Wired
+  bookmarks" items. A build made with `swift run` isn't signed, so after each
+  rebuild macOS may ask once to let Swirl read them; choose Always Allow.
 - Wired 1.1 errors don't say which command they belong to, so Swirl matches
   each error to the last command it sent (for example "Upload /x: File or
   Directory Exists").

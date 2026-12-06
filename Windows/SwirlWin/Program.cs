@@ -27,9 +27,11 @@ namespace Swirl.Windows
             NewWindow();
         }
 
-        public void NewWindow()
+        /// <summary>Opens a new connection window, optionally connecting to a bookmark.</summary>
+        public void NewWindow(Bookmark bookmark = null)
         {
             var form = new MainForm();
+            if (bookmark != null) form.Shown += (s, e) => form.OpenBookmark(bookmark);
             windows.Add(form);
             form.FormClosed += (s, e) =>
             {

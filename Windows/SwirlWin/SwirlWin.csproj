@@ -40,12 +40,14 @@
     <Reference Include="System" />
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.Security" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
     <!-- The forms are built in code; SubType keeps Visual Studio from opening the designer. -->
     <Compile Include="AccountsPanel.cs"><SubType>Code</SubType></Compile>
     <Compile Include="AppSettings.cs" />
+    <Compile Include="Bookmarks.cs" />
     <Compile Include="ChatPanel.cs"><SubType>Code</SubType></Compile>
     <Compile Include="FilesPanel.cs"><SubType>Code</SubType></Compile>
     <Compile Include="MainForm.cs"><SubType>Code</SubType></Compile>

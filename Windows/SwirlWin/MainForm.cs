@@ -25,7 +25,9 @@ namespace Swirl.Windows
         private readonly ToolStripStatusLabel statusLabel;
         private readonly ToolStripMenuItem disconnectItem;
         private readonly PictureBox bannerBox;
+        private readonly ToolStripMenuItem bookmarksMenu;
         private bool wasConnected;
+        private string lastAddress = "", lastLogin = "", lastPassword = "";
 
         public MainForm()
         {
@@ -50,7 +52,9 @@ namespace Swirl.Windows
             fileMenu.DropDownItems.Add(new ToolStripMenuItem("&Close Window", null, (s, e) => Close(), Keys.Control | Keys.W));
             var helpMenu = new ToolStripMenuItem("&Help");
             helpMenu.DropDownItems.Add(new ToolStripMenuItem("&About Swirl", null, (s, e) => ShowAbout()));
+            bookmarksMenu = new ToolStripMenuItem("&Bookmarks");
             menu.Items.Add(fileMenu);
+            menu.Items.Add(bookmarksMenu);
             menu.Items.Add(helpMenu);
             MainMenuStrip = menu;
 
@@ -92,9 +96,12 @@ namespace Swirl.Windows
             Session.TransferChanged += t => UpdateTabTitles();
             Session.Notification += n => BeginInvoke((Action)(() => ShowNotification(n)));
             AppSettings.Changed += ApplySettings;
+            Bookmarks.Changed += BuildBookmarksMenu;
+            BuildBookmarksMenu();
             FormClosed += (s, e) =>
             {
                 AppSettings.Changed -= ApplySettings;
+                Bookmarks.Changed -= BuildBookmarksMenu;
                 Session.Disconnect();
             };
         }
@@ -163,6 +170,8 @@ namespace Swirl.Windows
                 }
                 catch (ArgumentException) { }
             }
+
+            if (bookmarksMenu.DropDownItems.Count > 0) bookmarksMenu.DropDownItems[0].Enabled = connected;
 
             bool admin = Session.Privileges.Has(PrivilegeKey.EditAccounts);
             if (connected && admin && !tabs.TabPages.Contains(accountsPage)) tabs.TabPages.Add(accountsPage);
@@ -322,6 +331,69 @@ namespace Swirl.Windows
             }
         }
 
+        // MARK: Bookmarks
+
+        /// <summary>Called by the connect form so "Add Bookmark" knows what was used.</summary>
+        public void RememberConnection(string address, string login, string password)
+        {
+            lastAddress = address;
+            lastLogin = login;
+            lastPassword = password;
+        }
+
+        /// <summary>Connects here if this window is free, otherwise in a new window.</summary>
+        public void OpenBookmark(Bookmark b)
+        {
+            if (Session.Status == ConnectionStatus.Connected || Session.Status == ConnectionStatus.Connecting)
+                SwirlContext.Current.NewWindow(b);
+            else
+                connectPanel.ConnectTo(b);
+        }
+
+        /// <summary>The menu is rebuilt whenever bookmarks change, so Ctrl+1–9 always work.</summary>
+        private void BuildBookmarksMenu()
+        {
+            bookmarksMenu.DropDownItems.Clear();
+            bookmarksMenu.DropDownItems.Add(new ToolStripMenuItem("&Add Bookmark for This Server…", null, (s, e) => AddBookmarkForCurrent(), Keys.Control | Keys.B)
+            {
+                Enabled = Session.Status == ConnectionStatus.Connected,
+            });
+            bookmarksMenu.DropDownItems.Add(new ToolStripSeparator());
+            var all = Bookmarks.All;
+            if (all.Count == 0)
+            {
+                bookmarksMenu.DropDownItems.Add(new ToolStripMenuItem("No Bookmarks") { Enabled = false });
+                return;
+            }
+            for (int i = 0; i < all.Count; i++)
+            {
+                var b = all[i];
+                var item = new ToolStripMenuItem(b.Name.Replace("&", "&&"), null, (s, e) => OpenBookmark(b))
+                {
+                    ToolTipText = (b.Login.Length > 0 ? b.Login + " @ " : "") + b.Address,
+                };
+                if (i < 9) item.ShortcutKeys = Keys.Control | (Keys.D1 + i);
+                bookmarksMenu.DropDownItems.Add(item);
+            }
+        }
+
+        private void AddBookmarkForCurrent()
+        {
+            if (Session.Status != ConnectionStatus.Connected || lastAddress.Length == 0) return;
+            var existing = Bookmarks.Matching(lastAddress, lastLogin);
+            if (existing != null)
+            {
+                if (MessageBox.Show(this, "This server is already bookmarked as \"" + existing.Name + "\". Update its saved password?",
+                                    "Add Bookmark", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    Bookmarks.Update(existing, lastPassword);
+                return;
+            }
+            var suggested = Session.ServerInfo?.Name;
+            if (string.IsNullOrWhiteSpace(suggested)) suggested = Session.Host;
+            var name = InputDialog.Ask(this, "Add Bookmark", "Name for this bookmark:", suggested, "Save");
+            if (!string.IsNullOrWhiteSpace(name)) Bookmarks.Add(name.Trim(), lastAddress, lastLogin, lastPassword);
+        }
+
         private void ShowSettings()
         {
             using (var form = new SettingsForm()) form.ShowDialog(this);
@@ -351,17 +423,51 @@ namespace Swirl.Windows
         }
     }
 
-    /// <summary>The address/login form shown until connected.</summary>
+    /// <summary>The bookmarks list and address/login form shown until connected.</summary>
     internal sealed class ConnectPanel : UserControl
     {
         private readonly MainForm owner;
         private readonly TextBox address, login, password;
-        private readonly Button connect, cancel;
+        private readonly Button connect, cancel, saveBookmark;
         private readonly Label message;
+        private readonly ListBox bookmarkList;
+        private readonly Label emptyHint;
+        private bool filling;
 
         public ConnectPanel(MainForm owner)
         {
             this.owner = owner;
+
+            // Left: bookmarks
+            var heading = new Label
+            {
+                Text = "Bookmarks", Dock = DockStyle.Top, AutoSize = false, Height = Dpi.S(28),
+                Font = new Font(SystemFonts.MessageBoxFont, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft,
+            };
+            bookmarkList = new ListBox
+            {
+                Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
+                DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Dpi.S(40),
+            };
+            bookmarkList.DrawItem += DrawBookmark;
+            emptyHint = new Label
+            {
+                Text = "No bookmarks yet.\n\nFill in the form, then choose\n\"Save as Bookmark…\".",
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter, ForeColor = SystemColors.GrayText,
+                Padding = new Padding(0, Dpi.S(20), 0, 0), BackColor = SystemColors.Window,
+            };
+            var deleteButton = new Button { Text = "Delete", AutoSize = true };
+            var listButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(0, Dpi.S(6), 0, 0) };
+            listButtons.Controls.Add(deleteButton);
+            var listHolder = new Panel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle };
+            listHolder.Controls.Add(bookmarkList);
+            listHolder.Controls.Add(emptyHint);
+            var left = new Panel { Dock = DockStyle.Left, Width = Dpi.S(250), Padding = new Padding(Dpi.S(10)) };
+            left.Controls.Add(listHolder);
+            left.Controls.Add(heading);
+            left.Controls.Add(listButtons);
+
+            // Right: the form, centred
             var title = new Label
             {
                 Text = "Connect to a Wired Server",
@@ -373,8 +479,9 @@ namespace Swirl.Windows
             address = new TextBox { Width = Dpi.S(260), Text = AppSettings.LastAddress };
             login = new TextBox { Width = Dpi.S(260), Text = AppSettings.LastLogin };
             password = new TextBox { Width = Dpi.S(260), UseSystemPasswordChar = true };
-            connect = new Button { Text = "Connect", AutoSize = true, Anchor = AnchorStyles.Right };
-            cancel = new Button { Text = "Cancel", AutoSize = true, Anchor = AnchorStyles.Right, Visible = false };
+            connect = new Button { Text = "Connect", AutoSize = true };
+            cancel = new Button { Text = "Cancel", AutoSize = true, Visible = false };
+            saveBookmark = new Button { Text = "Save as Bookmark…", AutoSize = true };
             message = new Label
             {
                 AutoSize = true, ForeColor = Color.Firebrick, MaximumSize = new Size(Dpi.S(380), 0),
@@ -403,7 +510,9 @@ namespace Swirl.Windows
             };
             buttons.Controls.Add(connect);
             buttons.Controls.Add(cancel);
-            grid.Controls.Add(buttons, 1, 3);
+            buttons.Controls.Add(saveBookmark);
+            grid.Controls.Add(buttons, 0, 3);
+            grid.SetColumnSpan(buttons, 2);
 
             var stack = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1 };
             stack.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -411,19 +520,26 @@ namespace Swirl.Windows
             stack.Controls.Add(grid);
             stack.Controls.Add(message);
             stack.Controls.Add(hint);
-            Controls.Add(stack);
+            var formArea = new Panel { Dock = DockStyle.Fill };
+            formArea.Controls.Add(stack);
 
-            // Keep the form block centred in the window.
+            Controls.Add(formArea);
+            Controls.Add(new Label { Dock = DockStyle.Left, Width = 1, BackColor = SystemColors.ControlDark });
+            Controls.Add(left);
+
+            // Keep the form block centred in its area.
             EventHandler center = (s, e) =>
             {
-                stack.Location = new Point(Math.Max(0, (ClientSize.Width - stack.Width) / 2),
-                                           Math.Max(0, (ClientSize.Height - stack.Height) / 2 - Dpi.S(20)));
+                stack.Location = new Point(Math.Max(0, (formArea.ClientSize.Width - stack.Width) / 2),
+                                           Math.Max(0, (formArea.ClientSize.Height - stack.Height) / 2 - Dpi.S(20)));
             };
-            Resize += center;
+            formArea.Resize += center;
             stack.SizeChanged += center;
 
             connect.Click += (s, e) => Connect();
             cancel.Click += (s, e) => { owner.Session.Disconnect(); Reset(); };
+            saveBookmark.Click += (s, e) => SaveBookmark();
+            deleteButton.Click += (s, e) => DeleteSelected();
             foreach (var box in new[] { address, login, password })
             {
                 box.KeyDown += (s, e) =>
@@ -431,12 +547,162 @@ namespace Swirl.Windows
                     if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Connect(); }
                 };
             }
+
+            bookmarkList.SelectedIndexChanged += (s, e) => FillFromSelection();
+            bookmarkList.DoubleClick += (s, e) => { if (Selected != null) Connect(); };
+            bookmarkList.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter && Selected != null) { e.SuppressKeyPress = true; Connect(); }
+                else if (e.KeyCode == Keys.Delete && Selected != null) { e.SuppressKeyPress = true; DeleteSelected(); }
+                else if (e.KeyCode == Keys.F2 && Selected != null) { e.SuppressKeyPress = true; Rename(Selected); }
+            };
+            bookmarkList.MouseDown += (s, e) =>
+            {
+                // Right-click selects the bookmark under the pointer before the menu opens.
+                if (e.Button != MouseButtons.Right) return;
+                int index = bookmarkList.IndexFromPoint(e.Location);
+                if (index >= 0) bookmarkList.SelectedIndex = index;
+            };
+            var menu = new ContextMenuStrip();
+            menu.Opening += (s, e) => BuildMenu(menu, e);
+            bookmarkList.ContextMenuStrip = menu;
+
+            Bookmarks.Changed += ReloadBookmarks;
+            Disposed += (s, e) => Bookmarks.Changed -= ReloadBookmarks;
+            ReloadBookmarks();
+
             VisibleChanged += (s, e) => { if (Visible) BeginInvoke((Action)(() => (address.Text.Length == 0 ? address : password).Focus())); };
         }
+
+        private Bookmark Selected => bookmarkList.SelectedItem as Bookmark;
 
         private static Label Caption(string text)
         {
             return new Label { Text = text, AutoSize = true, Anchor = AnchorStyles.Right, Margin = new Padding(0, Dpi.S(6), Dpi.S(6), 0) };
+        }
+
+        private void DrawBookmark(object sender, DrawItemEventArgs e)
+        {
+            e.DrawBackground();
+            if (e.Index < 0 || e.Index >= bookmarkList.Items.Count) return;
+            var b = (Bookmark)bookmarkList.Items[e.Index];
+            bool selected = (e.State & DrawItemState.Selected) != 0;
+            var pad = Dpi.S(8);
+            var top = new Rectangle(e.Bounds.X + pad, e.Bounds.Y + Dpi.S(3), e.Bounds.Width - pad * 2, e.Bounds.Height / 2);
+            var bottom = new Rectangle(top.X, e.Bounds.Y + e.Bounds.Height / 2, top.Width, e.Bounds.Height / 2 - Dpi.S(3));
+            using (var bold = new Font(e.Font, FontStyle.Bold))
+                TextRenderer.DrawText(e.Graphics, b.Name, bold, top, selected ? SystemColors.HighlightText : SystemColors.WindowText,
+                                      TextFormatFlags.Left | TextFormatFlags.Bottom | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            var detail = (b.Login.Length > 0 ? b.Login + " @ " : "") + b.Address;
+            TextRenderer.DrawText(e.Graphics, detail, e.Font, bottom, selected ? SystemColors.HighlightText : SystemColors.GrayText,
+                                  TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            e.DrawFocusRectangle();
+        }
+
+        private void ReloadBookmarks()
+        {
+            var selectedId = Selected?.Id;
+            filling = true;
+            bookmarkList.BeginUpdate();
+            bookmarkList.Items.Clear();
+            foreach (var b in Bookmarks.All) bookmarkList.Items.Add(b);
+            if (selectedId != null)
+            {
+                var again = Bookmarks.All.FirstOrDefault(b => b.Id == selectedId);
+                if (again != null) bookmarkList.SelectedItem = again;
+            }
+            bookmarkList.EndUpdate();
+            filling = false;
+            emptyHint.Visible = bookmarkList.Items.Count == 0;
+            bookmarkList.Visible = bookmarkList.Items.Count > 0;
+        }
+
+        private void FillFromSelection()
+        {
+            if (filling) return;
+            var b = Selected;
+            if (b == null) return;
+            address.Text = b.Address;
+            login.Text = b.Login;
+            password.Text = Bookmarks.Password(b);
+            message.Text = "";
+        }
+
+        private void BuildMenu(ContextMenuStrip menu, System.ComponentModel.CancelEventArgs e)
+        {
+            menu.Items.Clear();
+            var b = Selected;
+            if (b == null) { e.Cancel = true; return; }
+            menu.Items.Add(new ToolStripMenuItem("Connect", null, (s, a) => Connect()) { Font = new Font(menu.Font, FontStyle.Bold) });
+            menu.Items.Add(new ToolStripMenuItem("Connect in New Window", null, (s, a) => SwirlContext.Current.NewWindow(b)));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("Rename…", null, (s, a) => Rename(b)));
+            menu.Items.Add(new ToolStripMenuItem("Update with Current Details", null, (s, a) => UpdateBookmark(b)));
+            menu.Items.Add(new ToolStripMenuItem("Move Up", null, (s, a) => Bookmarks.Move(b, -1)) { Enabled = bookmarkList.SelectedIndex > 0 });
+            menu.Items.Add(new ToolStripMenuItem("Move Down", null, (s, a) => Bookmarks.Move(b, 1)) { Enabled = bookmarkList.SelectedIndex < bookmarkList.Items.Count - 1 });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("Delete…", null, (s, a) => DeleteSelected()));
+        }
+
+        private static string DefaultName(string addr)
+        {
+            var host = WiredSession.ParseAddress(addr).Item1;
+            return host.Length > 0 ? host : addr;
+        }
+
+        private void SaveBookmark()
+        {
+            var addr = address.Text.Trim();
+            if (addr.Length == 0)
+            {
+                MessageBox.Show(FindForm(), "Enter the server's address first.", "Save as Bookmark", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                address.Focus();
+                return;
+            }
+            var name = InputDialog.Ask(FindForm(), "Save as Bookmark", "Name for this bookmark:", DefaultName(addr), "Save");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            var b = Bookmarks.Add(name.Trim(), addr, login.Text.Trim(), password.Text);
+            filling = true;
+            bookmarkList.SelectedItem = Bookmarks.Find(b.Id);
+            filling = false;
+        }
+
+        private void UpdateBookmark(Bookmark b)
+        {
+            var addr = address.Text.Trim();
+            if (addr.Length == 0) return;
+            b.Address = addr;
+            b.Login = login.Text.Trim();
+            Bookmarks.Update(b, password.Text);
+        }
+
+        private void Rename(Bookmark b)
+        {
+            var name = InputDialog.Ask(FindForm(), "Rename Bookmark", "New name:", b.Name, "Rename");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            b.Name = name.Trim();
+            Bookmarks.Update(b, null);
+        }
+
+        private void DeleteSelected()
+        {
+            var b = Selected;
+            if (b == null) return;
+            if (MessageBox.Show(FindForm(), "Delete the bookmark \"" + b.Name + "\"?", "Delete Bookmark",
+                                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                Bookmarks.Remove(b);
+        }
+
+        /// <summary>Fills the form from a bookmark and connects.</summary>
+        public void ConnectTo(Bookmark b)
+        {
+            filling = true;
+            bookmarkList.SelectedItem = Bookmarks.Find(b.Id);
+            filling = false;
+            address.Text = b.Address;
+            login.Text = b.Login;
+            password.Text = Bookmarks.Password(b);
+            Connect();
         }
 
         private void Connect()
@@ -446,6 +712,7 @@ namespace Swirl.Windows
             AppSettings.LastAddress = addr;
             AppSettings.LastLogin = login.Text.Trim();
             AppSettings.Save();
+            owner.RememberConnection(addr, login.Text.Trim(), password.Text);
             SetBusy(true);
             message.Text = "Connecting to " + addr + "…";
             message.ForeColor = SystemColors.GrayText;
@@ -454,7 +721,7 @@ namespace Swirl.Windows
 
         private void SetBusy(bool busy)
         {
-            address.Enabled = login.Enabled = password.Enabled = connect.Enabled = !busy;
+            address.Enabled = login.Enabled = password.Enabled = connect.Enabled = saveBookmark.Enabled = bookmarkList.Enabled = !busy;
             cancel.Visible = busy;
         }
 

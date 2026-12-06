@@ -9,8 +9,14 @@ struct SwirlApp: App {
 
     var body: some Scene {
         // Every window is its own connection; File > New Window (⌘N) opens another.
-        WindowGroup("Swirl") {
-            ServerWindow()
+        // A window opened from the Bookmarks menu carries that bookmark's id.
+        WindowGroup("Swirl", for: UUID.self) { $bookmarkID in
+            ServerWindow(bookmarkID: bookmarkID)
+        }
+        .commands {
+            CommandMenu("Bookmarks") {
+                BookmarksMenu()
+            }
         }
 
         Settings {
@@ -34,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// One window: the connect form until logged in, then the server.
 struct ServerWindow: View {
+    let bookmarkID: UUID?
     @StateObject private var model = SessionModel()
 
     var body: some View {
@@ -63,6 +70,12 @@ struct ServerWindow: View {
         }
         .sheet(item: $model.userInfo) { item in
             UserInfoView(model: model, info: item.info)
+        }
+        .focusedSceneObject(model)
+        .onAppear {
+            if let bookmarkID, let bookmark = BookmarkStore.shared.bookmark(bookmarkID), model.canConnectHere {
+                model.connect(to: bookmark)
+            }
         }
         .onDisappear { model.session.disconnect() }
     }

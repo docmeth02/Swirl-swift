@@ -23,7 +23,12 @@ client in `../Client` does.
   again.
 - **Administration**: user info, kick and ban, broadcast, and an account
   editor for users, groups and every privilege
-- Several servers at once: File > New Connection (Ctrl+N) opens another window
+- **Bookmarks**: saved servers in a list on the connect screen (double-click to
+  connect, right-click to rename, update, reorder or delete) and in a Bookmarks
+  menu (Ctrl+1–Ctrl+9 for the first nine). Bookmarks > Add Bookmark for This
+  Server (Ctrl+B) saves the server you're on.
+- Several servers at once: File > New Connection (Ctrl+N) opens another window,
+  and a bookmark picked while connected opens in a new window
 - File > Settings for nick, status, icon picture and downloads folder; changes
   apply to open connections immediately
 
@@ -100,8 +105,10 @@ dotnet run -- 127.0.0.1:2000 <admin password>
   The connection is encrypted but the server's identity isn't checked. TLS
   versions are left to Windows, which covers TLS 1.2 and, where Windows still
   allows it, the TLS 1.0 that classic servers use.
-- Passwords aren't remembered between launches. The address and login are,
-  in `%APPDATA%\Swirl\settings.txt`.
+- Bookmarks are kept in `%APPDATA%\Swirl\bookmarks.txt`. Their passwords are
+  encrypted with Windows' data protection (DPAPI), so only your Windows account
+  on that PC can read them. Copying the file elsewhere keeps the bookmarks but
+  not the passwords.
 - Wired 1.1 errors don't say which command they belong to, so Swirl matches
   each error to the last command it sent (for example "Upload /x: File or
   Directory Exists").

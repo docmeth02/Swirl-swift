@@ -5,6 +5,8 @@ import SwirlKit
 
 struct ServerView: View {
     @ObservedObject var model: SessionModel
+    @ObservedObject private var bookmarks = BookmarkStore.shared
+    @State private var bookmarkName = ""
 
     private var session: WiredSession { model.session }
 
@@ -29,8 +31,47 @@ struct ServerView: View {
                 }
                 .help("Disconnect from this server")
             }
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    model.addBookmarkRequested = true
+                } label: {
+                    Label("Add Bookmark", systemImage: existingBookmark == nil ? "star" : "star.fill")
+                }
+                .help(existingBookmark.map { "Bookmarked as \"\($0.name)\"" } ?? "Add a bookmark for this server (⌘D)")
+            }
         }
         .frame(minWidth: 820, minHeight: 520)
+        .onChange(of: model.addBookmarkRequested) { requested in
+            if requested {
+                bookmarkName = existingBookmark?.name ?? session.serverInfo?.name ?? session.host
+            }
+        }
+        .alert(existingBookmark == nil ? "Add Bookmark" : "Already Bookmarked", isPresented: $model.addBookmarkRequested) {
+            if let existing = existingBookmark {
+                Button("Update Saved Password") {
+                    bookmarks.update(existing, password: model.lastPassword)
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                TextField("Name", text: $bookmarkName)
+                Button("Save") {
+                    let name = bookmarkName.trimmingCharacters(in: .whitespaces)
+                    guard !name.isEmpty else { return }
+                    bookmarks.add(name: name, address: model.lastAddress, login: model.lastLogin, password: model.lastPassword)
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+        } message: {
+            if let existing = existingBookmark {
+                Text("This server is saved as \"\(existing.name)\".")
+            } else {
+                Text("The password is kept in your Keychain.")
+            }
+        }
+    }
+
+    private var existingBookmark: Bookmark? {
+        bookmarks.matching(address: model.lastAddress, login: model.lastLogin)
     }
 
     private var subtitle: String {
