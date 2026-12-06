@@ -81,6 +81,8 @@ public final class WiredSession {
 
     private struct TransferRuntime {
         var partialURL: URL?
+        /// Keeps a download's local files to itself for as long as this is around.
+        var names: DownloadNames.Claim?
         var connection: DataConnection?
         var handle: FileHandle?
         var startDate = Date()
@@ -394,7 +396,9 @@ public final class WiredSession {
 
     // MARK: Incoming messages
 
-    private func handle(_ m: WiredMessage) {
+    /// Not private, so that tests can feed in messages without a server. Like
+    /// everything else here, it has to be called on `queue`.
+    func handle(_ m: WiredMessage) {
         switch m.code {
         case 200: serverInformation(m)
         case 201: loginSucceeded(m)
@@ -648,6 +652,7 @@ public final class WiredSession {
             if let key = command?.key,
                let i = transfers.firstIndex(where: { $0.remotePath == key && ($0.state == .preparing || $0.state == .connecting) }) {
                 transfers[i].state = .failed(text)
+                runtime[transfers[i].id] = nil
                 return
             }
         case "STAT":
@@ -951,14 +956,24 @@ public final class WiredSession {
         let base = folder.appendingPathComponent(name)
         var destination = base
         var partial = base.appendingPathExtensionRaw(Wired.partialSuffix)
-        if !FileManager.default.fileExists(atPath: partial.path) {
-            destination = Self.uniqueURL(base)
+        // A partial file that is lying there is picked up to be resumed,
+        // unless a download under way is writing it. Otherwise the download
+        // gets a name that neither exists nor is spoken for.
+        var hold = FileManager.default.fileExists(atPath: partial.path)
+            ? DownloadNames.shared.claim([destination, partial]) : nil
+        var n = 1
+        while hold == nil {
+            destination = n == 1 ? base : Self.numbered(base, n)
             partial = destination.appendingPathExtensionRaw(Wired.partialSuffix)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                hold = DownloadNames.shared.claim([destination, partial])
+            }
+            n += 1
         }
 
         let item = TransferItem(id: UUID(), kind: .download, remotePath: path, localURL: destination, size: size)
         transfers.append(item)
-        runtime[item.id] = TransferRuntime(partialURL: partial)
+        runtime[item.id] = TransferRuntime(partialURL: partial, names: hold)
         changed()
 
         let partialSize = Wired.fileSize(partial)
@@ -1086,6 +1101,7 @@ public final class WiredSession {
             }
         } catch {
             transfers[i].state = .failed(error.localizedDescription)
+            runtime[item.id] = nil
             return
         }
 
@@ -1142,18 +1158,60 @@ public final class WiredSession {
         changed()
     }
 
-    static func uniqueURL(_ url: URL) -> URL {
-        guard FileManager.default.fileExists(atPath: url.path) else { return url }
-        let dir = url.deletingLastPathComponent()
+    /// "name 2.ext", "name 3.ext" … next to `url`.
+    static func numbered(_ url: URL, _ n: Int) -> URL {
         let ext = url.pathExtension
         let stem = url.deletingPathExtension().lastPathComponent
+        return url.deletingLastPathComponent().appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+    }
+
+    static func uniqueURL(_ url: URL) -> URL {
+        guard FileManager.default.fileExists(atPath: url.path) else { return url }
         var n = 2
         while true {
-            let name = ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
+            let candidate = numbered(url, n)
             if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
             n += 1
         }
+    }
+}
+
+/// The local files that downloads under way are going to write, for every
+/// session in the process: each window has its own session, and they share
+/// the downloads folder. A download that hasn't started has written nothing
+/// yet, so these names can't be found by looking at the disk.
+final class DownloadNames {
+    static let shared = DownloadNames()
+    private init() {}
+
+    /// Gives its names back when the last reference to it goes.
+    final class Claim {
+        fileprivate let keys: [String]
+        fileprivate init(keys: [String]) { self.keys = keys }
+        deinit { DownloadNames.shared.release(keys) }
+    }
+
+    private let lock = NSLock()
+    private var taken: Set<String> = []
+
+    /// Two spellings that can name one file on a volume that ignores case and
+    /// Unicode normalization (the macOS default) share a key.
+    private static func key(_ url: URL) -> String {
+        url.standardizedFileURL.path.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
+    }
+
+    /// Takes all of `urls`, or none and returns nil if one of them is taken.
+    func claim(_ urls: [URL]) -> Claim? {
+        let keys = urls.map(Self.key)
+        lock.lock(); defer { lock.unlock() }
+        guard taken.isDisjoint(with: keys) else { return nil }
+        taken.formUnion(keys)
+        return Claim(keys: keys)
+    }
+
+    private func release(_ keys: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        taken.subtract(keys)
     }
 }
 
