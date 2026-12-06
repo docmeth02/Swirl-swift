@@ -18,6 +18,12 @@ final class LoginSequenceTests: XCTestCase {
     override func tearDown() {
         session.queue.sync { session.disconnect() }
         session = nil
+        closeListener()
+    }
+
+    /// Once only: the number of a closed socket is given to the next one that
+    /// is opened, and closing it again would close that.
+    private func closeListener() {
         if listener >= 0 { close(listener) }
         listener = -1
     }
@@ -50,6 +56,7 @@ final class LoginSequenceTests: XCTestCase {
     /// Opens a TCP port on this machine that takes connections and then says
     /// nothing, so that a login to it stays under way without any network.
     private func silentPort() throws -> Int {
+        closeListener()
         listener = socket(AF_INET, SOCK_STREAM, 0)
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
@@ -85,7 +92,7 @@ final class LoginSequenceTests: XCTestCase {
             try startLogin()
             receive(code, "Some Error")
             guard case .failed = status else { return XCTFail("\(code) left the login at \(status)") }
-            close(listener)
+            closeListener()
         }
     }
 }
