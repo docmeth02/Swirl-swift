@@ -86,8 +86,27 @@ SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> swift tes
 
 Without those variables the tests are skipped.
 
+The reconnect tests also need a deliberately unreliable proxy in front of the
+server, which they tell to cut or freeze connections:
+
+```sh
+python3 Tests/flaky_proxy.py 3000 127.0.0.1 2000 /tmp/proxyctl &
+SWIRL_TEST_ADDRESS=127.0.0.1:2000 SWIRL_TEST_ADMIN_PASSWORD=<password> \
+SWIRL_TEST_PROXY_ADDRESS=127.0.0.1:3000 SWIRL_TEST_PROXY_CONTROL=/tmp/proxyctl swift test
+```
+
 ## Notes
 
+- **Staying connected**: routers and firewalls quietly forget idle connections,
+  so Swirl sends a `PING` a minute after each `PONG` (PING doesn't reset your
+  idle time). If a PING gets no answer within a minute, the connection is
+  treated as dead.
+- **Reconnecting**: if the connection drops (Wi-Fi blip, sleep, router), the
+  window stays on the server with a "reconnecting" banner and retries after 2,
+  5, 10, 30 and 60 seconds, then every 2 minutes. **Reconnect Now** and
+  **Disconnect** are in the banner. Chat history and private messages are kept;
+  private chats end (the server closes them) and running transfers stop (start
+  them again to resume). A kick, ban or refused login is never retried.
 - Wired servers use self-signed certificates, so Swirl doesn't verify them.
   The connection is encrypted but the server's identity isn't checked.
 - Bookmark passwords are stored in the login keychain as "Swirl Wired

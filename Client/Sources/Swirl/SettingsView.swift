@@ -13,11 +13,22 @@ struct SettingsView: View {
     @AppStorage(ChatTextFont.sizeKey) private var fontSize = ChatTextFont.defaultSize
     @State private var families: [String] = []
 
+    // Nick and status are edited here and only saved (and sent to servers) when
+    // you press Return, leave the field, or close Settings, not on every keystroke.
+    @State private var nickDraft = ""
+    @State private var statusDraft = ""
+    @FocusState private var focusedField: Field?
+    private enum Field { case nick, status }
+
     var body: some View {
         Form {
             Section {
-                TextField("Nick", text: $nick, prompt: Text(Preferences.defaultNick))
-                TextField("Status", text: $status, prompt: Text("optional"))
+                TextField("Nick", text: $nickDraft, prompt: Text(Preferences.defaultNick))
+                    .focused($focusedField, equals: .nick)
+                    .onSubmit(commitNick)
+                TextField("Status", text: $statusDraft, prompt: Text("optional"))
+                    .focused($focusedField, equals: .status)
+                    .onSubmit(commitStatus)
                 LabeledContent("Icon") {
                     HStack(spacing: 10) {
                         UserIcon(data: icon.isEmpty ? nil : icon, size: 32)
@@ -30,7 +41,7 @@ struct SettingsView: View {
             } header: {
                 Text("Identity")
             } footer: {
-                Text("Changes apply to open connections right away.")
+                Text("Nick and status apply when you press Return or leave the field. Other changes apply right away.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -86,12 +97,42 @@ struct SettingsView: View {
         // Settings windows don't grow with their content, so give the form room
         // for everything; it scrolls if it ever needs more.
         .frame(width: 520, height: 620)
+        .onChange(of: focusedField) { _ in
+            // Leaving a field (clicking elsewhere, Tab) saves it.
+            commitNick()
+            commitStatus()
+        }
+        .onChange(of: nick) { value in
+            // Keep in step with /nick typed in a chat while Settings is open.
+            if focusedField != .nick { nickDraft = value }
+        }
+        .onChange(of: status) { value in
+            if focusedField != .status { statusDraft = value }
+        }
+        .onDisappear {
+            commitNick()
+            commitStatus()
+        }
         .onAppear {
+            nickDraft = nick
+            statusDraft = status
             if families.isEmpty { families = ChatTextFont.families }
             // A saved font that's since been uninstalled falls back to the system font.
             if !fontName.isEmpty && !families.contains(fontName) { fontName = "" }
         }
         .padding(.vertical, 8)
+    }
+
+    private func commitNick() {
+        let value = nickDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value != nick { nick = value }
+        nickDraft = value
+    }
+
+    private func commitStatus() {
+        let value = statusDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value != status { status = value }
+        statusDraft = value
     }
 
     private func chooseIcon() {

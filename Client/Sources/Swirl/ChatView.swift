@@ -119,6 +119,8 @@ struct ChatView: View {
         TextField("Message", text: $input, axis: .vertical)
             .chatFont()
             .textFieldStyle(.plain)
+            // Nothing can be sent while reconnecting; typed text stays put.
+            .disabled(session.status != .connected)
             .lineLimit(1...5)
             .focused($inputFocused)
             .onSubmit(send)

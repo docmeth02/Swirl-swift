@@ -48,7 +48,8 @@ struct ServerWindow: View {
 
     var body: some View {
         Group {
-            if model.session.status == .connected {
+            // Reconnecting still shows the server, with a banner, rather than the connect form.
+            if model.session.isOnline {
                 ServerView(model: model)
             } else {
                 ConnectView(model: model)

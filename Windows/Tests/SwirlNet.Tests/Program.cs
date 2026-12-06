@@ -71,7 +71,7 @@ namespace Swirl.Tests
     static class Program
     {
         static int failures;
-        static string address, adminPassword, temp;
+        static string address, adminPassword, temp, proxy, control;
         static readonly List<Client> clients = new List<Client>();
 
         static void Check(bool condition, string label)
@@ -113,7 +113,7 @@ namespace Swirl.Tests
         {
             if (args.Length < 2)
             {
-                Console.WriteLine("Usage: SwirlNet.Tests <host:port> <admin password>");
+                Console.WriteLine("Usage: SwirlNet.Tests <host:port> <admin password> [<proxy host:port> <proxy control dir>]");
                 return 2;
             }
             address = args[0];
@@ -132,6 +132,18 @@ namespace Swirl.Tests
                 Run("Resumed download", ResumeDownload);
                 Run("Accounts", Accounts);
                 Run("Kick", Kick);
+                if (args.Length >= 4)
+                {
+                    proxy = args[2];
+                    control = args[3];
+                    Run("Keepalive", Keepalive);
+                    Run("Reconnect after drop", ReconnectAfterDrop);
+                    Run("Silent connection", SilentConnection);
+                    Run("Disconnect / Reconnect Now", DisconnectAndReconnectNow);
+                    Run("No reconnect after kick", NoReconnectAfterKick);
+                    Run("Refused login stops reconnecting", RefusedLoginStops);
+                }
+                else Console.WriteLine("(Reconnect tests skipped: pass <proxy host:port> <proxy control dir> too.)");
             }
             finally
             {
@@ -374,6 +386,132 @@ namespace Swirl.Tests
 
             admin.Do(s => s.DeleteAccount(name, false));
             Check(admin.Eventually(s => !s.UserAccounts.Contains(name)), "account deleted");
+        }
+
+        // MARK: Keepalive and reconnect (through Tests/flaky_proxy.py)
+
+        static Client Fast(string nick)
+        {
+            var c = Make(nick);
+            c.Do(s =>
+            {
+                s.KeepaliveInterval = TimeSpan.FromSeconds(1);   // PING 1 s after each PONG; dead if no PONG within 1 s
+                s.ReconnectDelays = new[] { 0.5, 1.0 };
+                s.LoginTimeout = TimeSpan.FromSeconds(2);
+            });
+            return c;
+        }
+
+        static void Drop() => File.WriteAllText(Path.Combine(control, "drop"), "");
+        static void Freeze(bool on)
+        {
+            var f = Path.Combine(control, "freeze");
+            if (on) File.WriteAllText(f, ""); else if (File.Exists(f)) File.Delete(f);
+        }
+
+        static void Keepalive()
+        {
+            var c = Fast("Pinger");
+            Check(c.Login(proxy, "guest", "").Item1, "logs in through the proxy");
+            Thread.Sleep(4000);
+            Check(c.Get(s => s.Status) == ConnectionStatus.Connected, "idle with 1 s keepalive: several PING/PONG rounds, still connected");
+        }
+
+        static void ReconnectAfterDrop()
+        {
+            var admin = Connected("Admin", true);
+            var guest = Fast("Guest");
+            Check(guest.Login(proxy, "guest", "").Item1, "guest logs in through the proxy");
+            uint guestId = guest.Get(s => s.MyId);
+            admin.Eventually(s => s.User(guestId) != null);
+            admin.Do(s => s.SetTopic("Reconnect test topic"));
+            guest.Eventually(s => s.PublicRoom.Topic != null && s.PublicRoom.Topic.Text == "Reconnect test topic");
+            guest.Do(s => s.Say("before the drop"));
+            guest.Eventually(s => s.PublicRoom.Lines.Any(l => l.Text == "before the drop"));
+            admin.Do(s => s.SendPrivateMessage("hello guest", guestId));
+            guest.Eventually(s => s.Conversations.Count > 0);
+
+            Drop();
+            Check(guest.Eventually(s => s.IsReconnecting), "notices the drop");
+            Check(guest.Get(s => s.IsOnline), "still shows the server while reconnecting");
+            Check(guest.Eventually(s => s.Status == ConnectionStatus.Connected), "reconnects by itself");
+            var lines = guest.Get(s => s.PublicRoom.Lines.Select(l => l.Text).ToList());
+            Check(lines.Contains("before the drop"), "chat history kept");
+            Check(lines.Any(l => l.StartsWith("Connection lost")) && lines.Contains("Reconnected."), "lost / reconnected lines");
+            Check(guest.Get(s => s.Conversations[0].Messages[0].Text) == "hello guest", "private messages kept");
+            Check(!guest.Notifications.Any(n => n.Kind == NotificationKind.Disconnected), "no Disconnected alert for a recovered drop");
+            Check(!lines.Skip(lines.LastIndexOf("Reconnected.")).Any(l => l.Contains("changed the topic")), "the re-sent topic isn't announced as a change");
+            uint newId = guest.Get(s => s.MyId);
+            Check(guest.Eventually(s => s.Users.Any(u => u.Id == newId)), "user list reloaded");
+            Check(admin.Eventually(s => s.User(newId)?.Nick == "Guest"), "others see it rejoin");
+            guest.Do(s => s.Say("after the drop"));
+            Check(admin.Eventually(s => s.PublicRoom.Lines.Any(l => l.Text == "after the drop")), "chat works again");
+        }
+
+        static void SilentConnection()
+        {
+            var c = Fast("Silent");
+            Check(c.Login(proxy, "guest", "").Item1, "logs in");
+            Freeze(true);
+            try
+            {
+                Check(c.Eventually(s => s.IsReconnecting, 8000), "silent connection detected by the keepalive");
+                Check(c.Get(s => s.PublicRoom.Lines.Any(l => l.Text.Contains("stopped responding"))), "says why");
+                Thread.Sleep(3000);
+                Check(c.Get(s => s.IsReconnecting && s.ReconnectAttempt > 1), "attempts that hang time out and are retried");
+            }
+            finally { Freeze(false); }
+            Check(c.Eventually(s => s.Status == ConnectionStatus.Connected, 12000), "recovers once the network is back");
+        }
+
+        static void DisconnectAndReconnectNow()
+        {
+            var c = Fast("Quitter");
+            c.Do(s => s.ReconnectDelays = new[] { 60.0 });
+            Check(c.Login(proxy, "guest", "").Item1, "logs in");
+            Drop();
+            Check(c.Eventually(s => s.IsReconnecting), "reconnecting");
+            Check(c.Get(s => s.NextReconnect.HasValue && s.NextReconnect.Value > DateTime.Now.AddSeconds(30)), "next attempt is 60 s away");
+            c.Do(s => s.ReconnectNow());
+            Check(c.Eventually(s => s.Status == ConnectionStatus.Connected, 5000), "Reconnect Now skips the wait");
+            Drop();
+            Check(c.Eventually(s => s.IsReconnecting), "reconnecting again");
+            c.Do(s => s.Disconnect());
+            Thread.Sleep(1000);
+            Check(c.Get(s => s.Status) == ConnectionStatus.Disconnected, "Disconnect stops reconnecting");
+        }
+
+        static void NoReconnectAfterKick()
+        {
+            var admin = Connected("Admin", true);
+            var guest = Fast("Kicked");
+            Check(guest.Login(proxy, "guest", "").Item1, "logs in");
+            uint id = guest.Get(s => s.MyId);
+            admin.Eventually(s => s.User(id) != null);
+            admin.Do(s => s.Kick(id, "bye"));
+            Check(guest.Eventually(s => s.Status == ConnectionStatus.Disconnected), "kicked");
+            Thread.Sleep(2000);
+            Check(guest.Get(s => s.Status) == ConnectionStatus.Disconnected, "a kick is not retried");
+        }
+
+        static void RefusedLoginStops()
+        {
+            var admin = Connected("Admin", true);
+            var name = "rc" + Guid.NewGuid().ToString("N").Substring(0, 6);
+            admin.Do(s => s.SaveAccount(new AccountSpec { Name = name }, true, "old"));
+            admin.Eventually(s => s.UserAccounts.Contains(name));
+            var user = Fast("Changeling");
+            user.Do(s => s.ReconnectDelays = new[] { 1.5 });
+            Check(user.Login(proxy, name, "old").Item1, "logs in");
+            Drop();
+            Check(user.Eventually(s => s.IsReconnecting), "reconnecting");
+            AccountSpec spec = null;
+            admin.Do(s => s.ReadAccount(name, false, (a, e) => spec = a));
+            admin.Eventually(s => spec != null);
+            admin.Do(s => s.SaveAccount(spec, false, "new"));
+            Check(user.Eventually(s => s.Status == ConnectionStatus.Failed && s.FailureMessage.Contains("Login failed"), 8000),
+                  "a changed password ends reconnecting with a clear message");
+            admin.Do(s => s.DeleteAccount(name, false));
         }
 
         static void Kick()

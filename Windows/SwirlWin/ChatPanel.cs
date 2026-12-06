@@ -157,6 +157,8 @@ namespace Swirl.Windows
                 topicLabel.ForeColor = SystemColors.GrayText;
             }
             editTopic.Visible = roomId != Wired.PublicChat || Session.Privileges.Has(PrivilegeKey.ChangeTopic);
+            // Nothing can be sent while reconnecting; typed text stays put.
+            input.ReadOnly = Session.Status != ConnectionStatus.Connected;
         }
 
         private void EditTopic()

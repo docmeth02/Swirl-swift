@@ -329,5 +329,7 @@ public enum ConnectionStatus: Equatable {
     case disconnected
     case connecting
     case connected
+    /// The connection dropped; the next attempt is at the given time (or now, if it's past).
+    case reconnecting(at: Date)
     case failed(String)
 }

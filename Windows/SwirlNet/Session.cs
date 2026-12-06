@@ -105,6 +105,35 @@ namespace Swirl.Core
         }
         private readonly Dictionary<Guid, Runtime> runtime = new Dictionary<Guid, Runtime>();
 
+        // MARK: Keepalive and reconnecting
+
+        /// <summary>Reconnect by itself when the connection drops (not after a kick, ban or bad password).</summary>
+        public bool AutoReconnect { get; set; } = true;
+        /// <summary>
+        /// Time to wait after a PONG before sending the next PING. Routers forget idle
+        /// connections, so a connected session pings now and then.
+        /// </summary>
+        public TimeSpan KeepaliveInterval { get; set; } = TimeSpan.FromSeconds(60);
+        /// <summary>No PONG this long after a PING means the connection is dead.</summary>
+        public TimeSpan PongTimeout => KeepaliveInterval;
+        /// <summary>Seconds to wait before each reconnect attempt; the last one repeats.</summary>
+        public double[] ReconnectDelays { get; set; } = { 2, 5, 10, 30, 60, 120 };
+        /// <summary>A login that hasn't finished by then is given up on.</summary>
+        public TimeSpan LoginTimeout { get; set; } = TimeSpan.FromSeconds(20);
+        public int ReconnectAttempt { get; private set; }
+        /// <summary>When the next reconnect attempt happens (local time), or null while one is under way.</summary>
+        public DateTime? NextReconnect { get; private set; }
+        public bool IsReconnecting => Status == ConnectionStatus.Reconnecting;
+        /// <summary>True while there's a server to show: connected, or briefly reconnecting.</summary>
+        public bool IsOnline => Status == ConnectionStatus.Connected || IsReconnecting;
+
+        /// <summary>Bumped to cancel the pending keepalive step (the next PING, or its PONG deadline).</summary>
+        private int keepaliveGeneration;
+        private bool awaitingPong;
+        private int reconnectGeneration;
+        /// <summary>Set when we were kicked or banned, so the drop that follows isn't retried.</summary>
+        private bool removedByServer;
+
         public WiredSession(string nick, string status, byte[] image, string downloadsFolder, Action<Action> post)
         {
             Nick = nick;
@@ -128,15 +157,27 @@ namespace Swirl.Core
             Port = parsed.Item2;
             Login = string.IsNullOrEmpty(login) ? "guest" : login;
             this.password = password ?? "";
+            removedByServer = false;
             Status = ConnectionStatus.Connecting;
             FailureMessage = null;
-            loginCompletion = completion;
+            Open(completion);
+        }
+
+        /// <summary>Opens the control connection and logs in with the stored address and login.</summary>
+        private void Open(Action<bool, string> completion)
+        {
+            // A non-null loginCompletion marks "logging in" for the handlers below.
+            loginCompletion = completion ?? ((ok, error) => { });
             StatusChanged?.Invoke();
 
             var conn = new ControlConnection();
             connection = conn;
             conn.MessageReceived += m => post(() => { if (conn == connection) Handle(m); });
             conn.Closed += e => post(() => { if (conn == connection) ConnectionClosed(e); });
+            System.Threading.Tasks.Task.Delay(LoginTimeout).ContinueWith(_ => post(() =>
+            {
+                if (conn == connection && loginCompletion != null) FailLogin(Host + ":" + Port + " didn't answer.");
+            }));
             conn.ConnectAsync(Host, Port).ContinueWith(t => post(() =>
             {
                 if (conn != connection) return;
@@ -152,15 +193,29 @@ namespace Swirl.Core
             }));
         }
 
+        /// <summary>Disconnects, and stops any reconnecting.</summary>
         public void Disconnect()
         {
-            if (connection == null) return;
+            if (connection == null && !IsReconnecting) return;
+            StopKeepalive();
+            reconnectGeneration++;
+            ReconnectAttempt = 0;
+            NextReconnect = null;
             var conn = connection;
             connection = null;
-            conn.Close();
+            conn?.Close();
+            loginCompletion = null;
             ResetState();
             Status = ConnectionStatus.Disconnected;
             StatusChanged?.Invoke();
+        }
+
+        /// <summary>Skips the wait and tries to reconnect straight away.</summary>
+        public void ReconnectNow()
+        {
+            if (!IsReconnecting || connection != null) return;
+            reconnectGeneration++;
+            AttemptReconnect();
         }
 
         public static Tuple<string, int> ParseAddress(string address)
@@ -186,13 +241,24 @@ namespace Swirl.Core
             return Tuple.Create(text, Wired.DefaultPort);
         }
 
-        private void FailLogin(string message)
+        /// <summary>
+        /// A login that didn't work. While reconnecting, network trouble just means
+        /// "try again later"; a refused login (<paramref name="permanent"/>) stops for good.
+        /// </summary>
+        private void FailLogin(string message, bool permanent = false)
         {
             var completion = loginCompletion;
             loginCompletion = null;
             var conn = connection;
             connection = null;
             conn?.Close();
+            if (IsReconnecting && !permanent)
+            {
+                ScheduleReconnect();
+                return;
+            }
+            ReconnectAttempt = 0;
+            NextReconnect = null;
             ResetState();
             Status = ConnectionStatus.Failed;
             FailureMessage = message;
@@ -207,14 +273,106 @@ namespace Swirl.Core
                 FailLogin("The server closed the connection" + (error != null ? " (" + error.Message + ")" : "") + ".");
                 return;
             }
+            StopKeepalive();
             connection = null;
+            if (AutoReconnect && !removedByServer && Status == ConnectionStatus.Connected)
+            {
+                ConnectionLost(error?.Message);
+                return;
+            }
             ResetState();
             Status = ConnectionStatus.Disconnected;
             StatusChanged?.Invoke();
             Notify(new SessionNotification { Kind = NotificationKind.Disconnected, Text = error?.Message });
         }
 
-        private void ResetState()
+        /// <summary>Keeps the chat transcript and messages, drops what the server forgot, and retries.</summary>
+        private void ConnectionLost(string reason)
+        {
+            bool hadPrivateChats = Rooms.Keys.Any(k => k != Wired.PublicChat);
+            ResetState(keepPublicChat: true);
+            AddLine(Wired.PublicChat, ChatLineKind.Event,
+                    "Connection lost" + (string.IsNullOrEmpty(reason) ? "" : " (" + reason + ")") + ". Reconnecting…", "", 0);
+            if (hadPrivateChats)
+                AddLine(Wired.PublicChat, ChatLineKind.Event, "Private chats ended when the connection dropped.", "", 0);
+            ReconnectAttempt = 0;
+            Status = ConnectionStatus.Reconnecting;
+            ScheduleReconnect();
+        }
+
+        private void ScheduleReconnect()
+        {
+            ReconnectAttempt++;
+            var delay = ReconnectDelays[Math.Min(ReconnectAttempt, ReconnectDelays.Length) - 1];
+            Status = ConnectionStatus.Reconnecting;
+            NextReconnect = DateTime.Now.AddSeconds(delay);
+            StatusChanged?.Invoke();
+            int generation = ++reconnectGeneration;
+            System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(delay)).ContinueWith(_ => post(() =>
+            {
+                if (generation == reconnectGeneration) AttemptReconnect();
+            }));
+        }
+
+        private void AttemptReconnect()
+        {
+            if (!IsReconnecting || connection != null) return;
+            NextReconnect = null;
+            Open(null);
+        }
+
+        // Keepalive: PING, wait for the PONG, wait KeepaliveInterval, PING again.
+
+        private void StartKeepalive()
+        {
+            StopKeepalive();
+            ScheduleKeepalive(KeepaliveInterval, SendPing);
+        }
+
+        private void StopKeepalive()
+        {
+            keepaliveGeneration++;
+            awaitingPong = false;
+        }
+
+        private void ScheduleKeepalive(TimeSpan delay, Action step)
+        {
+            int generation = ++keepaliveGeneration;
+            System.Threading.Tasks.Task.Delay(delay).ContinueWith(_ => post(() =>
+            {
+                if (generation == keepaliveGeneration) step();
+            }));
+        }
+
+        private void SendPing()
+        {
+            if (Status != ConnectionStatus.Connected || connection == null) return;
+            awaitingPong = true;
+            // Sent directly so it doesn't disturb which command errors are matched to.
+            connection.Send("PING");
+            ScheduleKeepalive(PongTimeout, PongMissed);
+        }
+
+        private void PongReceived()
+        {
+            if (!awaitingPong) return;
+            awaitingPong = false;
+            ScheduleKeepalive(KeepaliveInterval, SendPing);
+        }
+
+        private void PongMissed()
+        {
+            if (!awaitingPong || Status != ConnectionStatus.Connected || connection == null) return;
+            // No answer to our PING: give up on this connection now rather than
+            // waiting minutes for Windows to notice.
+            awaitingPong = false;
+            var conn = connection;
+            connection = null;
+            conn.Close();
+            ConnectionClosed(new IOException("the server stopped responding"));
+        }
+
+        private void ResetState(bool keepPublicChat = false)
         {
             foreach (var pair in runtime) pair.Value.Connection?.Cancel();
             runtime.Clear();
@@ -223,8 +381,19 @@ namespace Swirl.Core
                 t.State = TransferState.Failed;
                 t.Error = "Disconnected";
             }
-            Rooms.Clear();
-            Listings.Clear();
+            ChatRoom publicRoom;
+            if (keepPublicChat && Rooms.TryGetValue(Wired.PublicChat, out publicRoom))
+            {
+                publicRoom.Users.Clear();
+                Rooms.Clear();
+                Rooms[Wired.PublicChat] = publicRoom;
+                UsersChanged?.Invoke(Wired.PublicChat);
+            }
+            else
+            {
+                Rooms.Clear();
+                Listings.Clear();
+            }
             Invitations.Clear();
             pendingUserLists.Clear();
             pendingListings.Clear();
@@ -236,7 +405,7 @@ namespace Swirl.Core
             SearchResults = null;
             Searching = false;
             lastCommand = lastKey = null;
-            MyId = 0;
+            if (!keepPublicChat) MyId = 0;
             RoomsChanged?.Invoke();
             TransfersChanged?.Invoke();
         }
@@ -271,7 +440,7 @@ namespace Swirl.Core
             {
                 case 200: OnServerInformation(m); break;
                 case 201: OnLoginSucceeded(m); break;
-                case 202: break;
+                case 202: PongReceived(); break;
                 case 203: Banner = Core.User.Base64(m[0]); StatusChanged?.Invoke(); break;
                 case 300: OnChat(m, false); break;
                 case 301: OnChat(m, true); break;
@@ -377,8 +546,13 @@ namespace Swirl.Core
         private void OnLoginSucceeded(WiredMessage m)
         {
             MyId = m.Id(0);
+            bool wasReconnecting = IsReconnecting;
             Status = ConnectionStatus.Connected;
+            ReconnectAttempt = 0;
+            NextReconnect = null;
             if (!Rooms.ContainsKey(Wired.PublicChat)) Rooms[Wired.PublicChat] = new ChatRoom(Wired.PublicChat);
+            if (wasReconnecting) AddLine(Wired.PublicChat, ChatLineKind.Event, "Reconnected.", "", 0);
+            StartKeepalive();
             var completion = loginCompletion;
             loginCompletion = null;
             connection?.Send("WHO", "1");
@@ -532,7 +706,10 @@ namespace Swirl.Core
             }
             RemoveEverywhere(victim);
             if (victim == MyId)
+            {
+                removedByServer = true;
                 Notify(new SessionNotification { Kind = NotificationKind.Kicked, Nick = killerNick, Text = reason, Banned = banned });
+            }
         }
 
         private void OnUserInfo(WiredMessage m)
@@ -573,7 +750,8 @@ namespace Swirl.Core
             if (!Rooms.TryGetValue(roomId, out room)) return;
             var topic = new Topic { Nick = m[1], Login = m[2], Date = m.Date(4), Text = m[5] };
             // The first topic after login or joining is just shown; later ones are changes.
-            bool isChange = room.Topic != null || room.Lines.Count > 0;
+            // (After a reconnect the server re-sends the same topic, which isn't a change.)
+            bool isChange = room.Topic != null ? room.Topic.Text != topic.Text : room.Lines.Count > 0;
             room.Topic = topic;
             TopicChanged?.Invoke(roomId);
             if (isChange) AddLine(roomId, ChatLineKind.Event, topic.Nick + " changed the topic to \"" + topic.Text + "\".", "", 0);
@@ -652,9 +830,9 @@ namespace Swirl.Core
             var text = string.IsNullOrEmpty(m[0]) ? "Error " + m.Code : m[0];
             if (loginCompletion != null)
             {
-                if (m.Code == 510) FailLogin("Login failed. Check the login and password.");
-                else if (m.Code == 511) FailLogin("You are banned from this server.");
-                else FailLogin("The server refused the login: " + text + ".");
+                if (m.Code == 510) FailLogin("Login failed. Check the login and password.", permanent: true);
+                else if (m.Code == 511) FailLogin("You are banned from this server.", permanent: true);
+                else FailLogin("The server refused the login: " + text + ".", permanent: true);
                 return;
             }
             string command = lastCommand, key = lastKey ?? "";

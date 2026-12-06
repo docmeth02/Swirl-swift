@@ -89,6 +89,35 @@ public final class WiredSession {
     private var runtime: [UUID: TransferRuntime] = [:]
     private var changeScheduled = false
 
+    // MARK: Keepalive and reconnecting
+
+    /// Reconnect by itself when the connection drops (not after a kick, ban or bad password).
+    public var autoReconnect = true
+    /// Seconds to wait after a PONG before sending the next PING. Routers forget
+    /// idle connections, so a connected session pings now and then.
+    var keepaliveInterval: TimeInterval = 60
+    /// No PONG this long after a PING means the connection is dead.
+    var pongTimeout: TimeInterval { keepaliveInterval }
+    /// Waits between reconnect attempts; the last one repeats.
+    var reconnectDelays: [TimeInterval] = [2, 5, 10, 30, 60, 120]
+    /// A login that hasn't finished by then is given up on (the network can
+    /// accept a connection and then never answer, e.g. just after waking).
+    var loginTimeout: TimeInterval = 20
+    public private(set) var reconnectAttempt = 0
+    public var isReconnecting: Bool {
+        if case .reconnecting = status { return true }
+        return false
+    }
+    /// True while there's a server to show: connected, or briefly reconnecting.
+    public var isOnline: Bool { status == .connected || isReconnecting }
+
+    /// The pending keepalive step: the next PING, or the deadline for its PONG.
+    private var keepaliveWork: DispatchWorkItem?
+    private var awaitingPong = false
+    private var reconnectWork: DispatchWorkItem?
+    /// Set when we were kicked or banned, so the drop that follows isn't retried.
+    private var removedByServer = false
+
     public init(identity: Identity, downloadsFolder: URL, queue: DispatchQueue = .main) {
         self.identity = identity
         self.downloadsFolder = downloadsFolder
@@ -122,8 +151,15 @@ public final class WiredSession {
         self.port = port
         self.login = login.isEmpty ? "guest" : login
         self.password = password
+        removedByServer = false
         status = .connecting
-        loginCompletion = completion
+        open(completion: completion)
+    }
+
+    /// Opens the control connection and logs in with the stored address and login.
+    private func open(completion: ((Result<Void, Error>) -> Void)?) {
+        // A non-nil loginCompletion marks "logging in" for the handlers below.
+        loginCompletion = completion ?? { _ in }
         changed()
 
         let connection = ControlConnection(queue: queue)
@@ -132,6 +168,11 @@ public final class WiredSession {
         connection.onClose = { [weak self, weak connection] error in
             guard let self, let connection, connection === self.connection else { return }
             self.connectionClosed(error)
+        }
+        let host = self.host, port = self.port
+        queue.asyncAfter(deadline: .now() + loginTimeout) { [weak self, weak connection] in
+            guard let self, let connection, connection === self.connection, self.loginCompletion != nil else { return }
+            self.failLogin("\(host):\(port) didn't answer.")
         }
         connection.connect(host: host, port: port) { [weak self, weak connection] result in
             guard let self, let connection, connection === self.connection else { return }
@@ -144,14 +185,29 @@ public final class WiredSession {
         }
     }
 
+    /// Disconnects, and stops any reconnecting.
     public func disconnect() {
-        guard let connection else { return }
-        self.connection = nil
-        connection.onClose = nil
-        connection.close()
+        guard connection != nil || isReconnecting else { return }
+        stopKeepalive()
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        reconnectAttempt = 0
+        if let connection {
+            self.connection = nil
+            connection.onClose = nil
+            connection.close()
+        }
+        loginCompletion = nil
         resetState()
         status = .disconnected
         changed()
+    }
+
+    /// Skips the wait and tries to reconnect straight away.
+    public func reconnectNow() {
+        guard isReconnecting, connection == nil else { return }
+        reconnectWork?.cancel()
+        attemptReconnect()
     }
 
     static func parse(address: String) -> (String, Int) {
@@ -175,12 +231,19 @@ public final class WiredSession {
         return String(describing: error)
     }
 
-    private func failLogin(_ message: String) {
+    /// A login that didn't work. While reconnecting, network trouble just means
+    /// "try again later"; a refused login (`permanent`) stops for good.
+    private func failLogin(_ message: String, permanent: Bool = false) {
         let completion = loginCompletion
         loginCompletion = nil
         connection?.onClose = nil
         connection?.close()
         connection = nil
+        if isReconnecting && !permanent {
+            scheduleReconnect()
+            return
+        }
+        reconnectAttempt = 0
         resetState()
         status = .failed(message)
         changed()
@@ -192,14 +255,99 @@ public final class WiredSession {
             failLogin("The server closed the connection" + (error.map { " (\(Self.describe($0)))" } ?? "") + ".")
             return
         }
+        stopKeepalive()
         connection = nil
+        let reason = error.map(Self.describe)
+        if autoReconnect && !removedByServer && status == .connected {
+            connectionLost(reason)
+            return
+        }
         resetState()
         status = .disconnected
         changed()
-        event(.disconnected(error.map(Self.describe)))
+        event(.disconnected(reason))
     }
 
-    private func resetState() {
+    /// Keeps the chat transcript and messages, drops what the server forgot, and retries.
+    private func connectionLost(_ reason: String?) {
+        let hadPrivateChats = rooms.keys.contains { $0 != Wired.publicChat }
+        resetState(keepingPublicChat: true)
+        addLine(.event, "Connection lost" + (reason.map { " (\($0))" } ?? "") + ". Reconnecting…", to: Wired.publicChat)
+        if hadPrivateChats {
+            addLine(.event, "Private chats ended when the connection dropped.", to: Wired.publicChat)
+        }
+        reconnectAttempt = 0
+        status = .reconnecting(at: Date())
+        scheduleReconnect()
+    }
+
+    private func scheduleReconnect() {
+        reconnectAttempt += 1
+        let delay = reconnectDelays[min(reconnectAttempt, reconnectDelays.count) - 1]
+        status = .reconnecting(at: Date().addingTimeInterval(delay))
+        changed()
+        let work = DispatchWorkItem { [weak self] in self?.attemptReconnect() }
+        reconnectWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attemptReconnect() {
+        reconnectWork = nil
+        guard isReconnecting, connection == nil else { return }
+        status = .reconnecting(at: Date())
+        open(completion: nil)
+    }
+
+    // Keepalive: PING, wait for the PONG, wait keepaliveInterval, PING again.
+
+    private func startKeepalive() {
+        stopKeepalive()
+        scheduleKeepalive(after: keepaliveInterval) { $0.sendPing() }
+    }
+
+    private func stopKeepalive() {
+        keepaliveWork?.cancel()
+        keepaliveWork = nil
+        awaitingPong = false
+    }
+
+    private func scheduleKeepalive(after delay: TimeInterval, _ step: @escaping (WiredSession) -> Void) {
+        keepaliveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.keepaliveWork = nil
+            step(self)
+        }
+        keepaliveWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func sendPing() {
+        guard status == .connected, let connection else { return }
+        awaitingPong = true
+        // Sent directly so it doesn't disturb which command errors are matched to.
+        connection.send("PING")
+        scheduleKeepalive(after: pongTimeout) { $0.pongMissed() }
+    }
+
+    private func pongReceived() {
+        guard awaitingPong else { return }
+        awaitingPong = false
+        scheduleKeepalive(after: keepaliveInterval) { $0.sendPing() }
+    }
+
+    private func pongMissed() {
+        guard awaitingPong, status == .connected, let connection else { return }
+        // No answer to our PING: give up on this connection now rather than
+        // waiting minutes for the operating system to notice.
+        awaitingPong = false
+        self.connection = nil
+        connection.onClose = nil
+        connection.close()
+        connectionClosed(ConnectionError("the server stopped responding"))
+    }
+
+    private func resetState(keepingPublicChat: Bool = false) {
         for (id, rt) in runtime {
             rt.connection?.cancel()
             try? rt.handle?.close()
@@ -209,8 +357,13 @@ public final class WiredSession {
         }
         for i in transfers.indices where transfers[i].state.isActive { transfers[i].state = .failed("Disconnected") }
         runtime.removeAll()
-        rooms.removeAll()
-        listings.removeAll()
+        if keepingPublicChat, var room = rooms[Wired.publicChat] {
+            room.users.removeAll()
+            rooms = [Wired.publicChat: room]
+        } else {
+            rooms.removeAll()
+            listings.removeAll()
+        }
         invitations.removeAll()
         pendingUserLists.removeAll()
         pendingListings.removeAll()
@@ -245,7 +398,7 @@ public final class WiredSession {
         switch m.code {
         case 200: serverInformation(m)
         case 201: loginSucceeded(m)
-        case 202: break
+        case 202: pongReceived()
         case 203: banner = Data(base64Encoded: m[0], options: .ignoreUnknownCharacters)
         case 300, 301: chat(m, action: m.code == 301)
         case 302: clientJoined(m)
@@ -299,8 +452,12 @@ public final class WiredSession {
 
     private func loginSucceeded(_ m: WiredMessage) {
         myID = m.id(0)
+        let wasReconnecting = isReconnecting
         status = .connected
+        reconnectAttempt = 0
         rooms[Wired.publicChat] = rooms[Wired.publicChat] ?? ChatRoom(id: Wired.publicChat)
+        if wasReconnecting { addLine(.event, "Reconnected.", to: Wired.publicChat) }
+        startKeepalive()
         let completion = loginCompletion
         loginCompletion = nil
         connection?.send("WHO", ["1"])
@@ -402,7 +559,10 @@ public final class WiredSession {
         addLine(.event, "\(victimNick) was \(verb) by \(killerNick)\(reason.isEmpty ? "" : ": \(reason)").", to: Wired.publicChat)
         rooms[Wired.publicChat]?.users.removeAll { $0.id == victim }
         removeEverywhere(victim)
-        if victim == myID { event(.kicked(by: killerNick, reason: reason, banned: banned)) }
+        if victim == myID {
+            removedByServer = true
+            event(.kicked(by: killerNick, reason: reason, banned: banned))
+        }
     }
 
     private func broadcastReceived(_ m: WiredMessage) {
@@ -424,7 +584,8 @@ public final class WiredSession {
         let topic = Topic(nick: m[1], login: m[2], date: m.date(4), text: m[5])
         // The first topic after login or joining is just shown in the header;
         // later ones are changes worth a line in the transcript.
-        let isChange = rooms[roomID]!.topic != nil || !rooms[roomID]!.lines.isEmpty
+        // (After a reconnect the server re-sends the same topic, which isn't a change.)
+        let isChange = rooms[roomID]!.topic.map { $0.text != topic.text } ?? !rooms[roomID]!.lines.isEmpty
         rooms[roomID]!.topic = topic
         if isChange {
             addLine(.event, "\(topic.nick) changed the topic to \"\(topic.text)\".", to: roomID)
@@ -473,9 +634,9 @@ public final class WiredSession {
         let text = m[0].isEmpty ? "Error \(m.code)" : m[0]
         if loginCompletion != nil {
             switch m.code {
-            case 510: failLogin("Login failed. Check the login and password.")
-            case 511: failLogin("You are banned from this server.")
-            default: failLogin("The server refused the login: \(text).")
+            case 510: failLogin("Login failed. Check the login and password.", permanent: true)
+            case 511: failLogin("You are banned from this server.", permanent: true)
+            default: failLogin("The server refused the login: \(text).", permanent: true)
             }
             return
         }

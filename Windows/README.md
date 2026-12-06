@@ -102,8 +102,26 @@ cd Tests\SwirlNet.Tests
 dotnet run -- 127.0.0.1:2000 <admin password>
 ```
 
+Add a proxy address and control folder to run the reconnect tests too. They use
+the unreliable proxy from the Mac client's tests, `../Client/Tests/flaky_proxy.py`:
+
+```
+python3 ..\..\..\Client\Tests\flaky_proxy.py 3000 127.0.0.1 2000 C:\Temp\proxyctl
+dotnet run -- 127.0.0.1:2000 <admin password> 127.0.0.1:3000 C:\Temp\proxyctl
+```
+
 ## Notes
 
+- **Staying connected**: routers and firewalls quietly forget idle connections,
+  so Swirl sends a `PING` a minute after each `PONG` (PING doesn't reset your
+  idle time). If a PING gets no answer within a minute, the connection is
+  treated as dead.
+- **Reconnecting**: if the connection drops (Wi-Fi blip, sleep, router), the
+  window stays on the server with a "reconnecting" banner and retries after 2,
+  5, 10, 30 and 60 seconds, then every 2 minutes. **Reconnect Now** and
+  **Disconnect** are in the banner. Chat history and private messages are kept;
+  private chats end (the server closes them) and running transfers stop (start
+  them again to resume). A kick, ban or refused login is never retried.
 - Wired servers use self-signed certificates, so Swirl doesn't verify them.
   The connection is encrypted but the server's identity isn't checked. TLS
   versions are left to Windows, which covers TLS 1.2 and, where Windows still

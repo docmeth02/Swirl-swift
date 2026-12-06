@@ -26,6 +26,9 @@ namespace Swirl.Windows
         private readonly ToolStripMenuItem disconnectItem;
         private readonly PictureBox bannerBox;
         private readonly ToolStripMenuItem bookmarksMenu;
+        private readonly Panel reconnectBar;
+        private readonly Label reconnectLabel;
+        private readonly Timer reconnectTicker;
         private bool wasConnected;
         private string lastAddress = "", lastLogin = "", lastPassword = "";
 
@@ -89,8 +92,28 @@ namespace Swirl.Windows
 
             connectPanel = new ConnectPanel(this) { Dock = DockStyle.Fill };
 
+            // Shown while a dropped connection is being re-established.
+            reconnectLabel = new Label
+            {
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true,
+                ForeColor = Color.FromArgb(90, 60, 0), Padding = new Padding(Dpi.S(10), 0, 0, 0),
+            };
+            var reconnectNow = new Button { Text = "Reconnect Now", AutoSize = true, Margin = new Padding(Dpi.S(4), Dpi.S(5), Dpi.S(4), 0) };
+            var giveUp = new Button { Text = "Disconnect", AutoSize = true, Margin = new Padding(Dpi.S(4), Dpi.S(5), Dpi.S(8), 0) };
+            reconnectNow.Click += (s, e) => Session.ReconnectNow();
+            giveUp.Click += (s, e) => Session.Disconnect();
+            var reconnectButtons = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, BackColor = Color.Transparent };
+            reconnectButtons.Controls.Add(reconnectNow);
+            reconnectButtons.Controls.Add(giveUp);
+            reconnectBar = new Panel { Dock = DockStyle.Top, Height = Dpi.S(38), BackColor = Color.FromArgb(255, 243, 205), Visible = false };
+            reconnectBar.Controls.Add(reconnectLabel);
+            reconnectBar.Controls.Add(reconnectButtons);
+            reconnectTicker = new Timer { Interval = 500 };
+            reconnectTicker.Tick += (s, e) => UpdateReconnectBar();
+
             Controls.Add(tabs);
             Controls.Add(bannerBox);
+            Controls.Add(reconnectBar);
             Controls.Add(connectPanel);
             Controls.Add(status);
             Controls.Add(menu);
@@ -107,10 +130,28 @@ namespace Swirl.Windows
             BuildBookmarksMenu();
             FormClosed += (s, e) =>
             {
+                reconnectTicker.Stop();
                 AppSettings.Changed -= ApplySettings;
                 Bookmarks.Changed -= BuildBookmarksMenu;
                 Session.Disconnect();
             };
+        }
+
+        private void UpdateReconnectBar()
+        {
+            bool reconnecting = Session.IsReconnecting;
+            if (reconnectBar.Visible != reconnecting) reconnectBar.Visible = reconnecting;
+            if (!reconnecting)
+            {
+                reconnectTicker.Stop();
+                return;
+            }
+            if (!reconnectTicker.Enabled) reconnectTicker.Start();
+            var next = Session.NextReconnect;
+            int seconds = next.HasValue ? (int)Math.Ceiling((next.Value - DateTime.Now).TotalSeconds) : 0;
+            reconnectLabel.Text = "Connection to " + Session.Host + " lost. " +
+                (seconds > 0 ? "Reconnecting in " + seconds + " s" : "Reconnecting now") +
+                (Session.ReconnectAttempt > 1 ? " (attempt " + Session.ReconnectAttempt + ")" : "") + "…";
         }
 
         private static TabPage Page(string title, Control content)
@@ -140,7 +181,9 @@ namespace Swirl.Windows
 
         private void OnStatusChanged()
         {
-            bool connected = Session.Status == ConnectionStatus.Connected;
+            // Reconnecting counts as connected here, so the window keeps showing the server.
+            bool connected = Session.IsOnline;
+            UpdateReconnectBar();
             if (connected != wasConnected)
             {
                 wasConnected = connected;
@@ -162,7 +205,8 @@ namespace Swirl.Windows
 
             var info = Session.ServerInfo;
             Text = connected && info != null ? info.Name + " — Swirl" : "Swirl";
-            statusLabel.Text = connected
+            statusLabel.Text = Session.IsReconnecting ? "Reconnecting to " + Session.Host + "…"
+                : connected
                 ? (info?.Description ?? "") + "   •   " + Session.Users.Count + " user" + (Session.Users.Count == 1 ? "" : "s") + " online   •   " + Session.Host
                 : "Not connected";
 
