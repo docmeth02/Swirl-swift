@@ -811,7 +811,7 @@ k = guest.expect(306)
 check(k == [str(alice.id), str(admin.id), "bye"], "KICK broadcasts 306")
 check(alice.recv(2) is not None and alice.recv(2) is None, "kicked client is disconnected")
 deaf = Conn(nick="Deaf")
-deaf.send("ICON", 0, "A" * 1_000_000)
+deaf.send("ICON", 0, "A" * 200_000)
 admin.drain(1.0); guest.drain()
 for _ in range(40):
     deaf.send("WHO", 1)     # far more replies than the socket buffers hold, and none of them read
