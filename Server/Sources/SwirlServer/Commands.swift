@@ -209,6 +209,8 @@ extension WiredServer {
     /// (5 seconds) and closes anyway.
     private func drop(_ client: Client) {
         clientDisconnected(client)
+        // Nothing that was just sent to it may still be waiting for a flush.
+        client.channel.flush()
         client.channel.close(promise: nil)
     }
 
