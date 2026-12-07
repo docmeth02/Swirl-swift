@@ -17,6 +17,9 @@ public enum Wired {
     public static let publicChat: UInt32 = 1
     /// RFC 2 §4.2: the "Wired checksum" covers the first megabyte of a file.
     public static let checksumLength = 1_048_576
+    /// The longest command accepted, in bytes. This is the original server's
+    /// limit; a client's icon image is the largest field in normal use.
+    public static let maximumCommandLength = 262_144
     /// Suffix the original wired server used for partially uploaded files.
     public static let partialSuffix = ".WiredTransfer"
 }
@@ -128,14 +131,20 @@ enum WiredDate {
     private static let formatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
-        f.timeZone = TimeZone.current
         return f
     }()
     private static let lock = NSLock()
 
-    static func string(_ date: Date) -> String {
+    /// The offset is always written as "+hh:mm", the way the original server
+    /// writes it. The formatter would write "Z" for UTC, which RFC 2 allows
+    /// but no client has seen from a server, and an offset with seconds for
+    /// dates from before a place had a time zone, which it doesn't allow.
+    static func string(_ date: Date, timeZone: TimeZone = .current) -> String {
         lock.lock(); defer { lock.unlock() }
-        return formatter.string(from: date)
+        formatter.timeZone = timeZone
+        let dateAndTime = formatter.string(from: date).prefix("yyyy-MM-ddTHH:mm:ss".count)
+        let offset = timeZone.secondsFromGMT(for: date)
+        return dateAndTime + String(format: "%@%02d:%02d", offset < 0 ? "-" : "+", abs(offset) / 3600, abs(offset) % 3600 / 60)
     }
 
     static func date(_ string: String) -> Date? {
@@ -160,6 +169,7 @@ final class EOTFrameDecoder: ByteToMessageDecoder {
             return .needMoreData
         }
         let length = index - view.startIndex
+        if length > maximumFrameLength { throw FrameTooLong() }
         let frame = buffer.readSlice(length: length)!
         buffer.moveReaderIndex(forwardBy: 1)
         context.fireChannelRead(wrapInboundOut(frame))

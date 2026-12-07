@@ -70,6 +70,14 @@ public final class WiredSession {
     private var pendingListings: [String: [FileItem]] = [:]
     private var listCallbacks: [String: [(DirectoryListing) -> Void]] = [:]
     private var pendingSearch: [FileItem] = []
+    /// SEARCH commands that haven't been answered, by a 421 or an error.
+    /// Only the last one's results are shown.
+    private var searchesUnderWay = 0
+    /// NEWS commands whose list hasn't ended (321).
+    private var newsListsUnderWay = 0
+    /// News posted (322) in that time. A list replaces `news`, and may or
+    /// may not have them.
+    private var newsPostedMeanwhile: [NewsPost] = []
     private var statCallbacks: [String: [(Result<FileInfo, Error>) -> Void]] = [:]
     private var infoCallbacks: [UInt32: [(UserInfo) -> Void]] = [:]
     private var accountCallbacks: [String: [(Result<AccountSpec, Error>) -> Void]] = [:]
@@ -77,17 +85,30 @@ public final class WiredSession {
     private var pendingGroupAccounts: [String] = []
     private var privateChatInvites: [UInt32?] = []
     private var quietFolders: Set<String> = []
-    /// Wired errors carry no context, so remember what was asked last.
-    private var lastCommand: (name: String, key: String)?
+    /// A command that was sent and whose outcome isn't known yet.
+    private struct SentCommand {
+        let name: String
+        var key: String
+        let sent = Date()
+    }
+    /// Wired errors don't say which command they answer, so the commands still
+    /// open are kept here, oldest first, and an error goes to the first one
+    /// that can produce it (see `takeCommand(failingWith:)`).
+    private var unanswered: [SentCommand] = []
 
     private struct TransferRuntime {
         var partialURL: URL?
+        /// Keeps a download's local files to itself for as long as this is around.
+        var names: DownloadNames.Claim?
+        /// The transfer's place among the GETs and PUTs sent, once its own
+        /// is out. Until then no answer from the server can be meant for it.
+        var asked: Int?
         var connection: DataConnection?
-        var handle: FileHandle?
         var startDate = Date()
         var progress: ProgressAccumulator?
     }
     private var runtime: [UUID: TransferRuntime] = [:]
+    private var transfersAsked = 0
     private var changeScheduled = false
 
     // MARK: Keepalive and reconnecting
@@ -144,9 +165,14 @@ public final class WiredSession {
     // MARK: Connecting
 
     /// Connects and logs in. `address` may be "host" or "host:port".
+    /// `completion` isn't called if `disconnect()` or another `connect` ends
+    /// the attempt first.
     public func connect(address: String, login: String, password: String,
                         completion: @escaping (Result<Void, Error>) -> Void) {
         disconnect()
+        // Also when there was nothing to disconnect: threads can be opened
+        // and listings asked for while disconnected.
+        resetState()
         let (host, port) = Self.parse(address: address)
         self.host = host
         self.port = port
@@ -161,11 +187,16 @@ public final class WiredSession {
     private func open(completion: ((Result<Void, Error>) -> Void)?) {
         // A non-nil loginCompletion marks "logging in" for the handlers below.
         loginCompletion = completion ?? { _ in }
+        passedOverDuringLogin = nil
         changed()
 
         let connection = ControlConnection(queue: queue)
         self.connection = connection
-        connection.onMessage = { [weak self] message in self?.handle(message) }
+        // A connection that was given up may still deliver what it had read.
+        connection.onMessage = { [weak self, weak connection] message in
+            guard let self, let connection, connection === self.connection else { return }
+            self.handle(message)
+        }
         connection.onClose = { [weak self, weak connection] error in
             guard let self, let connection, connection === self.connection else { return }
             self.connectionClosed(error)
@@ -173,7 +204,12 @@ public final class WiredSession {
         let host = self.host, port = self.port
         queue.asyncAfter(deadline: .now() + loginTimeout) { [weak self, weak connection] in
             guard let self, let connection, connection === self.connection, self.loginCompletion != nil else { return }
-            self.failLogin("\(host):\(port) didn't answer.")
+            if let answer = self.passedOverDuringLogin {
+                // Something answered, but not the way a Wired server does. Trying again won't change that.
+                self.failLogin("\(host):\(port) didn't complete the login. It answered: \(answer).", permanent: true)
+            } else {
+                self.failLogin("\(host):\(port) didn't answer.")
+            }
         }
         connection.connect(host: host, port: port) { [weak self, weak connection] result in
             guard let self, let connection, connection === self.connection else { return }
@@ -222,7 +258,8 @@ public final class WiredSession {
             if rest.hasPrefix(":"), let port = Int(rest.dropFirst()) { return (host, port) }
             return (host, Wired.defaultPort)
         }
-        let parts = text.split(separator: ":")
+        // More than one colon is a bare v6 address, as in "fe80::1".
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
         if parts.count == 2, let port = Int(parts[1]) { return (String(parts[0]), port) }
         return (text, Wired.defaultPort)
     }
@@ -324,10 +361,9 @@ public final class WiredSession {
     }
 
     private func sendPing() {
-        guard status == .connected, let connection else { return }
+        guard status == .connected, connection != nil else { return }
         awaitingPong = true
-        // Sent directly so it doesn't disturb which command errors are matched to.
-        connection.send("PING")
+        send("PING")
         scheduleKeepalive(after: pongTimeout) { $0.pongMissed() }
     }
 
@@ -351,7 +387,6 @@ public final class WiredSession {
     private func resetState(keepingPublicChat: Bool = false) {
         for (id, rt) in runtime {
             rt.connection?.cancel()
-            try? rt.handle?.close()
             if let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive {
                 transfers[i].state = .failed("Disconnected")
             }
@@ -366,22 +401,123 @@ public final class WiredSession {
             listings.removeAll()
         }
         invitations.removeAll()
+        if keepingPublicChat {
+            // The messages stay to be read, but the ids they were kept under
+            // will belong to other users. Counting down from the top gives
+            // ids no server hands out, so nothing can be sent to them.
+            for i in conversations.indices { conversations[i].id = UInt32.max - UInt32(i) }
+        } else {
+            conversations.removeAll()
+            news.removeAll()
+            userAccounts.removeAll()
+            groupAccounts.removeAll()
+            serverInfo = nil
+            banner = nil
+            privileges = Privileges()
+        }
         pendingUserLists.removeAll()
+        pendingNews = nil
         pendingListings.removeAll()
+        pendingSearch.removeAll()
+        pendingUserAccounts.removeAll()
+        pendingGroupAccounts.removeAll()
+        quietFolders.removeAll()
         listCallbacks.removeAll()
-        statCallbacks.removeAll()
         infoCallbacks.removeAll()
+        let stats = statCallbacks, accounts = accountCallbacks
+        statCallbacks.removeAll()
         accountCallbacks.removeAll()
         privateChatInvites.removeAll()
         searchResults = nil
         searching = false
-        lastCommand = nil
+        unanswered.removeAll()
+        pendingSearch = []
+        searchesUnderWay = 0
+        newsListsUnderWay = 0
+        newsPostedMeanwhile = []
         myID = 0
+        // Whoever waits for an answer is told that none will come. Last, so
+        // that what they do in turn finds the state reset.
+        let disconnected = ConnectionError("Disconnected")
+        stats.values.joined().forEach { $0(.failure(disconnected)) }
+        accounts.values.joined().forEach { $0(.failure(disconnected)) }
     }
 
     private func send(_ name: String, _ fields: [String] = [], key: String = "") {
-        lastCommand = (name, key)
+        dropUnansweredCommands()
+        unanswered.append(SentCommand(name: name, key: key))
         connection?.send(name, fields)
+        // A command that succeeds without a reply is followed by a PING. The
+        // 202 for it comes after any error the command caused, so it tells
+        // when the command is settled.
+        if name != "PING" && !Self.answeredCommands.contains(name) { send("PING") }
+    }
+
+    // MARK: Matching replies to commands
+
+    /// Commands a server answers with a message of their own when they
+    /// succeed. The others succeed silently; `send` puts a PING behind them.
+    private static let answeredCommands: Set<String> = [
+        "GET", "PUT", "STAT", "LIST", "SEARCH", "INFO", "WHO", "NEWS", "PRIVCHAT",
+        "READUSER", "READGROUP", "USERS", "GROUPS", "PING",
+    ]
+
+    /// The errors each command can come back with, from RFC 2 §6.2 and from
+    /// what servers do in practice. 500 to 503 can follow any command.
+    private static let possibleErrors: [String: Set<Int>] = [
+        "SAY": [516], "ME": [516], "TOPIC": [516], "BROADCAST": [516], "MSG": [512],
+        "WHO": [516], "INVITE": [512, 516], "JOIN": [516],
+        "INFO": [512, 516], "KICK": [512, 515, 516], "BAN": [512, 515, 516],
+        "POST": [516], "CLEARNEWS": [516],
+        "LIST": [520], "STAT": [520], "SEARCH": [520], "GET": [516, 520, 523], "PUT": [516, 520, 521, 522, 523],
+        "FOLDER": [516, 520, 521], "DELETE": [516, 520], "MOVE": [516, 520, 521],
+        "COMMENT": [516, 520, 521], "TYPE": [516, 520],
+        "USERS": [516], "GROUPS": [516], "READUSER": [513, 516], "READGROUP": [513, 516],
+        "CREATEUSER": [513, 514, 516], "CREATEGROUP": [514, 516], "EDITUSER": [513, 516], "EDITGROUP": [513, 516],
+        "DELETEUSER": [513, 516], "DELETEGROUP": [513, 516],
+    ]
+
+    private static func canFail(_ name: String, with code: Int) -> Bool {
+        name != "PING" && ((500...503).contains(code) || possibleErrors[name]?.contains(code) == true)
+    }
+
+    /// How long a command stays open without an answer. One that a server
+    /// never answers would otherwise collect every later error it could
+    /// have caused.
+    private static let answerLifetime: TimeInterval = 30
+
+    private func dropUnansweredCommands() {
+        let cutoff = Date().addingTimeInterval(-Self.answerLifetime)
+        guard let first = unanswered.first, first.sent < cutoff else { return }
+        for command in unanswered where command.sent < cutoff && command.name == "FOLDER" { quietFolders.remove(command.key) }
+        unanswered.removeAll { $0.sent < cutoff }
+    }
+
+    /// Notes that the answer to a command arrived: to the oldest open one with
+    /// one of these names and, if given, this key.
+    private func noteAnswer(to names: String..., key: String? = nil) {
+        if let i = unanswered.firstIndex(where: { names.contains($0.name) && (key == nil || $0.key == key) }) {
+            settle(through: i)
+        }
+    }
+
+    /// The command an error with this code belongs to: the oldest open one that can produce it.
+    private func takeCommand(failingWith code: Int) -> SentCommand? {
+        dropUnansweredCommands()
+        guard let i = unanswered.firstIndex(where: { Self.canFail($0.name, with: code) }) else { return nil }
+        let command = unanswered[i]
+        settle(through: i)
+        return command
+    }
+
+    /// Closes the command at `index`, and with it the commands before it that
+    /// succeed silently: a server that answers in order, as the original
+    /// does, would have sent an error for one of those first. Commands with
+    /// a reply of their own stay open until it comes.
+    private func settle(through index: Int) {
+        let earlier = unanswered[..<index]
+        for command in earlier where command.name == "FOLDER" { quietFolders.remove(command.key) }
+        unanswered.replaceSubrange(...index, with: earlier.filter { Self.answeredCommands.contains($0.name) })
     }
 
     static let clientVersion: String = {
@@ -395,7 +531,25 @@ public final class WiredSession {
 
     // MARK: Incoming messages
 
-    private func handle(_ m: WiredMessage) {
+    /// Not private, so that tests can feed in messages without a server. Like
+    /// everything else here, it has to be called on `queue`.
+    func handle(_ m: WiredMessage) {
+        switch m.code {
+        case 202: noteAnswer(to: "PING")
+        case 308: noteAnswer(to: "INFO")
+        case 311: noteAnswer(to: "WHO", key: m[0])
+        case 321: noteAnswer(to: "NEWS")
+        case 330: noteAnswer(to: "PRIVCHAT")
+        case 400, 401: noteAnswer(to: "GET", "PUT", key: m[0])
+        case 402: noteAnswer(to: "STAT", key: m[0])
+        case 411: noteAnswer(to: "LIST", key: m[0])
+        case 421: noteAnswer(to: "SEARCH")
+        case 600: noteAnswer(to: "READUSER", key: m[0])
+        case 601: noteAnswer(to: "READGROUP", key: m[0])
+        case 611: noteAnswer(to: "USERS")
+        case 621: noteAnswer(to: "GROUPS")
+        default: break
+        }
         switch m.code {
         case 200: serverInformation(m)
         case 201: loginSucceeded(m)
@@ -412,8 +566,8 @@ public final class WiredSession {
         case 310: pendingUserLists[m.id(0), default: []].append(User(message: m))
         case 311: userListDone(m)
         case 320: pendingNews = (pendingNews ?? []) + [NewsPost(nick: m[0], date: m.date(1), text: m[2])]
-        case 321: news = Self.chronological(pendingNews ?? []); pendingNews = nil
-        case 322: news.append(NewsPost(nick: m[0], date: m.date(1), text: m[2]))
+        case 321: newsDone()
+        case 322: newsPosted(NewsPost(nick: m[0], date: m.date(1), text: m[2]))
         case 330: privateChatCreated(m)
         case 331: invited(m)
         case 332: addLine(.event, "\(nick(m.id(1))) declined the invitation.", to: m.id(0))
@@ -425,7 +579,7 @@ public final class WiredSession {
         case 410: if let item = FileItem(message: m) { pendingListings[WiredPath.parent(item.path), default: []].append(item) }
         case 411: listingDone(m)
         case 420: if let item = FileItem(message: m) { pendingSearch.append(item) }
-        case 421: searchResults = pendingSearch; pendingSearch = []; searching = false
+        case 421: searchDone()
         case 500...599: errorReceived(m)
         case 600: accountReceived(m, group: false)
         case 601: accountReceived(m, group: true)
@@ -443,16 +597,43 @@ public final class WiredSession {
         serverInfo = ServerInfo(appVersion: m[0], protocolVersion: m[1], name: m[2], description: m[3],
                                 startTime: m.date(4), filesCount: m.int(5), filesSize: m.int64(6))
         guard loginCompletion != nil, let connection else { return }
-        connection.send("NICK", [identity.nick.isEmpty ? login : identity.nick])
-        connection.send("ICON", [String(identity.icon), identity.image?.base64EncodedString() ?? ""])
-        connection.send("STATUS", [identity.status])
-        connection.send("CLIENT", [Self.clientVersion])
-        connection.send("USER", [login])
-        connection.send("PASS", [password.isEmpty ? "" : Wired.sha1Hex(password)])
+        for (name, fields) in loginCommands() { connection.send(name, fields) }
+    }
+
+    /// The text of the last error that was passed over during this login
+    /// (see `errorReceived`), for the message if the login never completes.
+    private var passedOverDuringLogin: String?
+
+    /// Whether the server speaks Wired 1.1. STATUS and BANNER came with it
+    /// (RFC 2 §1.4), and a 1.0 server answers them with 501. So did the image
+    /// in ICON (§6.2.19); the original 1.0 server reads a command in one
+    /// piece of at most 8 KB, which an image would run over.
+    /// A server that names no version is taken to be current.
+    var serverSupportsWired11: Bool {
+        guard let version = serverInfo?.protocolVersion, !version.isEmpty else { return true }
+        return version.compare("1.1", options: .numeric) != .orderedAscending
+    }
+
+    /// The commands of the login sequence after HELLO (RFC 2 §3.1), for the
+    /// protocol version the server gave in its 200.
+    func loginCommands() -> [(name: String, fields: [String])] {
+        var commands: [(name: String, fields: [String])] = [("NICK", [identity.nick.isEmpty ? login : identity.nick])]
+        if serverSupportsWired11 {
+            commands.append(("ICON", [String(identity.icon), identity.image?.base64EncodedString() ?? ""]))
+            commands.append(("STATUS", [identity.status]))
+        } else {
+            commands.append(("ICON", [String(identity.icon)]))
+        }
+        commands.append(("CLIENT", [Self.clientVersion]))
+        commands.append(("USER", [login]))
+        commands.append(("PASS", [password.isEmpty ? "" : Wired.sha1Hex(password)]))
+        return commands
     }
 
     private func loginSucceeded(_ m: WiredMessage) {
         myID = m.id(0)
+        // Nothing asked for before this login can still be answered.
+        unanswered.removeAll()
         let wasReconnecting = isReconnecting
         status = .connected
         reconnectAttempt = 0
@@ -463,8 +644,20 @@ public final class WiredSession {
         loginCompletion = nil
         connection?.send("WHO", ["1"])
         connection?.send("PRIVILEGES")
+        // Nothing asked for before this login is still to be answered,
+        // whether it went out on the old connection or on none.
+        searchesUnderWay = 0
+        searching = false
+        pendingSearch = []
+        pendingNews = nil
+        newsPostedMeanwhile = []
+        newsListsUnderWay = 1
         connection?.send("NEWS")
-        connection?.send("BANNER")
+        if serverSupportsWired11 {
+            connection?.send("BANNER")
+        } else {
+            banner = nil    // not the one of the server this window showed before
+        }
         completion?(.success(()))
     }
 
@@ -609,7 +802,7 @@ public final class WiredSession {
         if let me { room.users = [me] }
         rooms[roomID] = room
         let invite = privateChatInvites.isEmpty ? nil : privateChatInvites.removeFirst()
-        if let invite { connection?.send("INVITE", [String(invite), String(roomID)]) }
+        if let invite { send("INVITE", [String(invite), String(roomID)], key: nick(invite)) }
     }
 
     private func invited(_ m: WiredMessage) {
@@ -626,6 +819,34 @@ public final class WiredSession {
                                        freeSpace: m.int64(1), loading: false)
         listings[path] = listing
         listCallbacks.removeValue(forKey: path)?.forEach { $0(listing) }
+    }
+
+    private func newsPosted(_ post: NewsPost) {
+        news.append(post)
+        if newsListsUnderWay > 0 { newsPostedMeanwhile.append(post) }
+    }
+
+    private func newsDone() {
+        var list = Self.chronological(pendingNews ?? [])
+        for post in newsPostedMeanwhile
+        where !list.contains(where: { $0.nick == post.nick && $0.date == post.date && $0.text == post.text }) {
+            list.append(post)
+        }
+        news = list
+        pendingNews = nil
+        newsListsUnderWay = max(0, newsListsUnderWay - 1)
+        if newsListsUnderWay == 0 { newsPostedMeanwhile = [] }
+    }
+
+    /// A 421, or an error, ends one search. Results are shown for the last
+    /// one sent only, and only if the search wasn't cleared since.
+    private func searchDone(failed: Bool = false) {
+        searchesUnderWay = max(0, searchesUnderWay - 1)
+        if searchesUnderWay == 0, searching {
+            if !failed { searchResults = pendingSearch }
+            searching = false
+        }
+        pendingSearch = []
     }
 
     private func fileInfoReceived(_ m: WiredMessage) {
@@ -647,18 +868,26 @@ public final class WiredSession {
             switch m.code {
             case 510: failLogin("Login failed. Check the login and password.", permanent: true)
             case 511: failLogin("You are banned from this server.", permanent: true)
+            // "Not recognized", "not implemented", "syntax error": the server
+            // didn't take one of the commands of the login sequence. That
+            // doesn't decide the login; a 201 or 510 for PASS does. If
+            // neither comes, the login times out with this text.
+            case 501, 502, 503: passedOverDuringLogin = text
             default: failLogin("The server refused the login: \(text).", permanent: true)
             }
             return
         }
-        let command = lastCommand
-        lastCommand = nil
+        var command = takeCommand(failingWith: m.code)
         let error = ConnectionError(text)
         switch command?.name {
         case "GET", "PUT":
+            // Only a transfer that is still waiting for its answer: one that
+            // has its 400 can't be the one refused, and the same file may be
+            // on its way a second time.
             if let key = command?.key,
-               let i = transfers.firstIndex(where: { $0.remotePath == key && ($0.state == .preparing || $0.state == .connecting) }) {
+               let i = waitingTransferIndex(key, kind: command?.name == "GET" ? .download : .upload, queued: false) {
                 transfers[i].state = .failed(text)
+                runtime[transfers[i].id] = nil
                 return
             }
         case "STAT":
@@ -677,6 +906,21 @@ public final class WiredSession {
                 listings[key, default: DirectoryListing()].loading = false
                 listCallbacks.removeValue(forKey: key)
             }
+        case "INFO":
+            // The key is the user's id. The message names the user.
+            if let id = UInt32(command?.key ?? "") {
+                infoCallbacks[id] = nil
+                command?.key = nick(id)
+            }
+        case "SEARCH":
+            searchDone(failed: true)
+        case "NEWS":
+            // No list will come for this one.
+            newsListsUnderWay = max(0, newsListsUnderWay - 1)
+            if newsListsUnderWay == 0 { newsPostedMeanwhile = [] }
+        case "CLEARNEWS":
+            // The list was emptied here when the command went out.
+            reloadNews()
         case "FOLDER":
             if let key = command?.key, quietFolders.remove(key) != nil { return }
         default:
@@ -695,7 +939,9 @@ public final class WiredSession {
             "CREATEUSER": "Create account", "CREATEGROUP": "Create group", "EDITUSER": "Edit account",
             "EDITGROUP": "Edit group", "DELETEUSER": "Delete account", "DELETEGROUP": "Delete group",
             "READUSER": "Read account", "READGROUP": "Read group", "USERS": "List accounts", "GROUPS": "List groups",
-            "SEARCH": "Search", "INVITE": "Invite", "JOIN": "Join",
+            "SEARCH": "Search", "INVITE": "Invite", "JOIN": "Join", "DECLINE": "Decline", "LEAVE": "Leave",
+            "SAY": "Chat", "ME": "Chat", "WHO": "User list", "NEWS": "News", "PRIVCHAT": "Private chat",
+            "NICK": "Nick", "STATUS": "Status", "ICON": "Icon",
         ]
         let label = labels[name] ?? name
         return key.isEmpty ? label : "\(label) \(key)"
@@ -779,7 +1025,7 @@ public final class WiredSession {
         invitations.removeAll { $0.chat == invitation.chat }
         rooms[invitation.chat] = ChatRoom(id: invitation.chat)
         send("JOIN", [String(invitation.chat)])
-        send("WHO", [String(invitation.chat)])
+        send("WHO", [String(invitation.chat)], key: String(invitation.chat))
         changed()
     }
 
@@ -805,19 +1051,19 @@ public final class WiredSession {
 
     public func setStatus(_ text: String) {
         identity.status = text
-        if status == .connected { send("STATUS", [text]) }
+        if status == .connected && serverSupportsWired11 { send("STATUS", [text]) }
     }
 
     public func setImage(_ png: Data?) {
         identity.image = png
-        if status == .connected { send("ICON", [String(identity.icon), png?.base64EncodedString() ?? ""]) }
+        if status == .connected && serverSupportsWired11 { send("ICON", [String(identity.icon), png?.base64EncodedString() ?? ""]) }
     }
 
     // MARK: Users
 
     public func getInfo(_ userID: UInt32, completion: @escaping (UserInfo) -> Void) {
         infoCallbacks[userID, default: []].append(completion)
-        send("INFO", [String(userID)], key: nick(userID))
+        send("INFO", [String(userID)], key: String(userID))
     }
 
     public func kick(_ userID: UInt32, reason: String) {
@@ -848,7 +1094,9 @@ public final class WiredSession {
     }
 
     public func reloadNews() {
-        pendingNews = nil
+        // A list that is arriving is left to arrive.
+        if newsListsUnderWay == 0 { pendingNews = nil }
+        newsListsUnderWay += 1
         send("NEWS")
     }
 
@@ -867,7 +1115,8 @@ public final class WiredSession {
 
     public func list(_ path: String, completion: ((DirectoryListing) -> Void)? = nil) {
         if let completion { listCallbacks[path, default: []].append(completion) }
-        pendingListings[path] = []
+        // What has arrived for an earlier LIST of this path stays: its 411
+        // is still to come, and answers everyone who is waiting.
         if listings[path] == nil { listings[path] = DirectoryListing() } else { listings[path]!.loading = true }
         send("LIST", [path], key: path)
         changed()
@@ -880,12 +1129,13 @@ public final class WiredSession {
 
     public func search(_ query: String) {
         guard !query.isEmpty else {
-            searchResults = nil
-            changed()
+            clearSearch()
             return
         }
+        searchResults = nil
         pendingSearch = []
         searching = true
+        searchesUnderWay += 1
         send("SEARCH", [query])
         changed()
     }
@@ -986,14 +1236,24 @@ public final class WiredSession {
         let base = folder.appendingPathComponent(name)
         var destination = base
         var partial = base.appendingPathExtensionRaw(Wired.partialSuffix)
-        if !FileManager.default.fileExists(atPath: partial.path) {
-            destination = Self.uniqueURL(base)
+        // A partial file that is lying there is picked up to be resumed,
+        // unless a download under way is writing it. Otherwise the download
+        // gets a name that neither exists nor is spoken for.
+        var hold = FileManager.default.fileExists(atPath: partial.path)
+            ? DownloadNames.shared.claim([destination, partial]) : nil
+        var n = 1
+        while hold == nil {
+            destination = n == 1 ? base : Self.numbered(base, n)
             partial = destination.appendingPathExtensionRaw(Wired.partialSuffix)
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                hold = DownloadNames.shared.claim([destination, partial])
+            }
+            n += 1
         }
 
         let item = TransferItem(id: UUID(), kind: .download, remotePath: path, localURL: destination, size: size)
         transfers.append(item)
-        runtime[item.id] = TransferRuntime(partialURL: partial)
+        runtime[item.id] = TransferRuntime(partialURL: partial, names: hold)
         changed()
 
         let partialSize = Wired.fileSize(partial)
@@ -1023,8 +1283,14 @@ public final class WiredSession {
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state == .preparing else { return }
         transfers[i].offset = offset
         transfers[i].transferred = offset
+        markAsked(id)
         send("GET", [transfers[i].remotePath, String(offset)], key: transfers[i].remotePath)
         changed()
+    }
+
+    private func markAsked(_ id: UUID) {
+        transfersAsked += 1
+        runtime[id]?.asked = transfersAsked
     }
 
     /// Uploads a file or a whole folder into the remote folder `directory`.
@@ -1049,6 +1315,7 @@ public final class WiredSession {
             let checksum = Wired.checksum(of: local)
             self.queue.async {
                 guard let i = self.transfers.firstIndex(where: { $0.id == item.id }), self.transfers[i].state == .preparing else { return }
+                self.markAsked(item.id)
                 self.send("PUT", [remote, String(item.size), checksum], key: remote)
             }
         }
@@ -1057,10 +1324,8 @@ public final class WiredSession {
     public func cancel(_ id: UUID) {
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         transfers[i].state = .cancelled
-        if let rt = runtime.removeValue(forKey: id) {
-            rt.connection?.cancel()
-            try? rt.handle?.close()
-        }
+        // The file is the connection's: it closes it when it has stopped using it.
+        runtime.removeValue(forKey: id)?.connection?.cancel()
         changed()
     }
 
@@ -1075,14 +1340,20 @@ public final class WiredSession {
         changed()
     }
 
-    private func waitingTransferIndex(_ path: String) -> Int? {
-        transfers.firstIndex { t in
-            guard t.remotePath == path else { return false }
-            switch t.state {
-            case .preparing, .queued: return true
+    /// The transfer of `path` an answer from the server is for: of those
+    /// whose GET or PUT is out and has no 400 yet, the one that asked first.
+    /// The server names only the path, and answers in the order it was asked.
+    private func waitingTransferIndex(_ path: String, kind: TransferItem.Kind? = nil, queued: Bool = true) -> Int? {
+        func asked(_ i: Int) -> Int? { runtime[transfers[i].id]?.asked }
+        return transfers.indices.filter { i in
+            guard transfers[i].remotePath == path, asked(i) != nil else { return false }
+            if let kind, transfers[i].kind != kind { return false }
+            switch transfers[i].state {
+            case .preparing: return true
+            case .queued: return queued
             default: return false
             }
-        }
+        }.min { (asked($0) ?? 0) < (asked($1) ?? 0) }
     }
 
     private func transferQueued(_ m: WiredMessage) {
@@ -1095,12 +1366,25 @@ public final class WiredSession {
         let item = transfers[i]
         let offset = m.int64(1)
         let key = m[2]
+        var rt = runtime[item.id] ?? TransferRuntime()
+        // The server picks the offset, but only within what is known to be
+        // good: for a download, the part of the partial file that was asked
+        // to be kept; for an upload, the file itself.
+        let limit: Int64
+        switch item.kind {
+        case .download: limit = min(item.offset, rt.partialURL.map(Wired.fileSize) ?? 0)
+        case .upload: limit = item.size
+        }
+        guard (0...limit).contains(offset) else {
+            transfers[i].state = .failed("The server wants to continue at byte \(offset), which can't be right.")
+            runtime[item.id] = nil
+            return
+        }
         transfers[i].state = .connecting
         transfers[i].offset = offset
         transfers[i].transferred = offset
 
         let mode: DataConnection.Mode
-        var rt = runtime[item.id] ?? TransferRuntime()
         do {
             switch item.kind {
             case .download:
@@ -1111,16 +1395,16 @@ public final class WiredSession {
                 let handle = try FileHandle(forWritingTo: partial)
                 try handle.truncate(atOffset: UInt64(offset))
                 try handle.seek(toOffset: UInt64(offset))
-                rt.handle = handle
-                mode = .download(handle: handle, expected: max(0, item.size - offset))
+                // Not as a subtraction first: the size comes from the server's listing.
+                mode = .download(handle: handle, expected: item.size > offset ? item.size - offset : 0)
             case .upload:
                 let handle = try FileHandle(forReadingFrom: item.localURL)
                 try handle.seek(toOffset: UInt64(offset))
-                rt.handle = handle
                 mode = .upload(handle: handle, remaining: max(0, item.size - offset))
             }
         } catch {
             transfers[i].state = .failed(error.localizedDescription)
+            runtime[item.id] = nil
             return
         }
 
@@ -1143,7 +1427,16 @@ public final class WiredSession {
         rt.startDate = Date()
         runtime[id] = rt
 
-        connection.start(host: host, port: port + 1, key: key, mode: mode,
+        // The server's transfer port, at the address the control connection
+        // reached the server by.
+        guard port < Int(UInt16.max), var address = self.connection?.remoteAddress else {
+            queue.async { [weak self] in
+                self?.transferFinished(id, error: ConnectionError("There is no transfer port to connect to."))
+            }
+            return
+        }
+        address.port = port + 1
+        connection.start(address: address, key: key, mode: mode,
                          progress: { accumulator.add($0) },
                          completion: { [weak self] error in
                              accumulator.flush()
@@ -1154,7 +1447,6 @@ public final class WiredSession {
 
     private func transferFinished(_ id: UUID, error: Error?) {
         let rt = runtime.removeValue(forKey: id)
-        try? rt?.handle?.close()
         guard let i = transfers.firstIndex(where: { $0.id == id }), transfers[i].state.isActive else { return }
         if let error {
             transfers[i].state = .failed(Self.describe(error))
@@ -1177,18 +1469,60 @@ public final class WiredSession {
         changed()
     }
 
-    static func uniqueURL(_ url: URL) -> URL {
-        guard FileManager.default.fileExists(atPath: url.path) else { return url }
-        let dir = url.deletingLastPathComponent()
+    /// "name 2.ext", "name 3.ext" … next to `url`.
+    static func numbered(_ url: URL, _ n: Int) -> URL {
         let ext = url.pathExtension
         let stem = url.deletingPathExtension().lastPathComponent
+        return url.deletingLastPathComponent().appendingPathComponent(ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)")
+    }
+
+    static func uniqueURL(_ url: URL) -> URL {
+        guard FileManager.default.fileExists(atPath: url.path) else { return url }
         var n = 2
         while true {
-            let name = ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"
-            let candidate = dir.appendingPathComponent(name)
+            let candidate = numbered(url, n)
             if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
             n += 1
         }
+    }
+}
+
+/// The local files that downloads under way are going to write, for every
+/// session in the process: each window has its own session, and they share
+/// the downloads folder. A download that hasn't started has written nothing
+/// yet, so these names can't be found by looking at the disk.
+final class DownloadNames {
+    static let shared = DownloadNames()
+    private init() {}
+
+    /// Gives its names back when the last reference to it goes.
+    final class Claim {
+        fileprivate let keys: [String]
+        fileprivate init(keys: [String]) { self.keys = keys }
+        deinit { DownloadNames.shared.release(keys) }
+    }
+
+    private let lock = NSLock()
+    private var taken: Set<String> = []
+
+    /// Two spellings that can name one file on a volume that ignores case and
+    /// Unicode normalization (the macOS default) share a key.
+    private static func key(_ url: URL) -> String {
+        url.standardizedFileURL.path.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
+    }
+
+    /// Takes all of `urls`, or none and returns nil if one of them is taken.
+    func claim(_ urls: [URL]) -> Claim? {
+        let keys = urls.map(Self.key)
+        lock.lock(); defer { lock.unlock() }
+        guard taken.isDisjoint(with: keys) else { return nil }
+        taken.formUnion(keys)
+        return Claim(keys: keys)
+    }
+
+    private func release(_ keys: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        taken.subtract(keys)
     }
 }
 

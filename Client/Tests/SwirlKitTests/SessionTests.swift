@@ -212,6 +212,23 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(eventually(admin) {
             admin.news.last?.id != announced && admin.news.last?.text == marker && admin.news.last?.date != nil
         })
+
+        // A guest may not clear the news. Its own list is emptied when the
+        // command goes out, and is fetched again when the server refuses.
+        // Nothing else is under way that could bring the post back.
+        XCTAssertTrue(eventually(guest) { guest.news.last?.text == marker })
+        on(guest) { guest.clearNews() }
+        XCTAssertTrue(eventually(guest) { guest.news.last?.text == marker })
+    }
+
+    func testWhoWaitsForAnAnswerHearsAboutADisconnect() throws {
+        let guest = try connected("Guest")
+        var result: Result<FileInfo, Error>?
+        on(guest) {
+            guest.stat("/Uploads") { result = $0 }
+            guest.disconnect()
+        }
+        guard case .failure? = result else { return XCTFail("no answer, or an answer: \(String(describing: result))") }
     }
 
     func testFilesAndTransfers() throws {
@@ -303,6 +320,53 @@ final class SessionTests: XCTestCase {
         on(admin) { admin.delete(remoteDir + "/" + name) }
     }
 
+    /// Stopping a download in the middle leaves its file to the connection to
+    /// close. What is on disk afterwards has to be good to carry on from.
+    func testADownloadStoppedHalfWayIsCarriedOn() throws {
+        let admin = try connected("Admin", admin: true)
+        // An account that downloads slowly enough to be stopped in the middle.
+        let login = "slow\(UUID().uuidString.prefix(6))"
+        var privileges = Privileges()
+        privileges[.download] = 1
+        privileges[.downloadSpeed] = 700_000
+        on(admin) { admin.saveAccount(AccountSpec(name: login, privileges: privileges, isGroup: false), isNew: true, newPassword: "pw") }
+
+        let content = randomData(3_000_000)
+        let name = "stop-\(UUID().uuidString.prefix(8)).bin"
+        let local = temp.appendingPathComponent(name)
+        try content.write(to: local)
+        on(admin) { admin.upload(local, to: "/Uploads") }
+        XCTAssertTrue(eventually(admin, timeout: 20) { admin.transfers.first?.state == .finished })
+
+        let slow = makeSession("Slow")
+        if case .failure(let error) = connect(slow, login: login, password: "pw") { throw error }
+        on(slow) { slow.list("/Uploads") }
+        XCTAssertTrue(eventually(slow) { slow.listings["/Uploads"]?.items.contains { $0.name == name } ?? false })
+        let item = slow.queue.sync { slow.listings["/Uploads"]!.items.first { $0.name == name }! }
+        let downloads = slow.queue.sync { slow.downloadsFolder }
+        let partial = downloads.appendingPathComponent(name + Wired.partialSuffix)
+
+        on(slow) { slow.download(item) }
+        XCTAssertTrue(eventually(slow, timeout: 20) { slow.transfers.last.map { $0.state == .running && $0.transferred > 1_200_000 } ?? false })
+        on(slow) { slow.transfers.last.map { slow.cancel($0.id) } }
+        // The server has to see the connection end before it takes the file's next GET.
+        Thread.sleep(forTimeInterval: 1)
+        let kept = Wired.fileSize(partial)
+        XCTAssertGreaterThan(kept, 1_000_000)
+        XCTAssertLessThan(kept, Int64(content.count))
+        XCTAssertEqual(try Data(contentsOf: partial), content.prefix(Int(kept)))
+
+        on(slow) { slow.download(item) }
+        XCTAssertTrue(eventually(slow, timeout: 20) { slow.transfers.last?.state == .finished })
+        on(slow) { XCTAssertEqual(slow.transfers.last?.offset, kept, "carried on from the partial file") }
+        XCTAssertEqual(try Data(contentsOf: downloads.appendingPathComponent(name)), content)
+
+        on(admin) {
+            admin.delete("/Uploads/" + name)
+            admin.deleteAccount(login, group: false)
+        }
+    }
+
     func testAccounts() throws {
         let admin = try connected("Admin", admin: true)
         let name = "user\(UUID().uuidString.prefix(6))"
@@ -330,6 +394,59 @@ final class SessionTests: XCTestCase {
 
         on(admin) { admin.deleteAccount(name, group: false) }
         XCTAssertTrue(eventually(admin) { !admin.userAccounts.contains(name) })
+    }
+
+    func testWhatIsDoneWhileDisconnectedIsNotCarriedOver() throws {
+        let admin = try connected("Admin", admin: true)
+        on(admin) {
+            admin.disconnect()
+            admin.openConversation(with: 1)
+        }
+        if case .failure(let error) = connect(admin, login: "guest", password: "") { XCTFail("\(error)") }
+        on(admin) { XCTAssertTrue(admin.conversations.isEmpty) }
+    }
+
+    func testAnAbandonedLoginChangesNothing() throws {
+        let s = makeSession("Quitter")
+        var completed = false
+        on(s) {
+            s.connect(address: self.address, login: "guest", password: "") { _ in completed = true }
+            s.disconnect()
+        }
+        // Long enough for the server's replies to an attempt that went ahead.
+        Thread.sleep(forTimeInterval: 1)
+        on(s) {
+            XCTAssertEqual(s.status, .disconnected)
+            XCTAssertTrue(s.users.isEmpty)
+            XCTAssertFalse(completed)
+        }
+    }
+
+    func testNothingIsCarriedOverToTheNextConnection() throws {
+        let admin = try connected("Admin", admin: true)
+        let guest = try connected("Guest")
+        let adminID = admin.queue.sync { admin.myID }
+        on(guest) { guest.sendPrivateMessage("hello", to: adminID) }
+        on(guest) { guest.postNews("news \(UUID().uuidString)") }
+        XCTAssertTrue(eventually(admin) { admin.conversations.count == 1 && !admin.news.isEmpty && admin.banner != nil })
+        XCTAssertTrue(eventually(admin) { admin.privileges.has(.kickUsers) && admin.serverInfo != nil })
+
+        on(admin) { admin.disconnect() }
+        on(admin) {
+            XCTAssertTrue(admin.conversations.isEmpty)
+            XCTAssertTrue(admin.news.isEmpty)
+            XCTAssertNil(admin.banner)
+            XCTAssertNil(admin.serverInfo)
+            XCTAssertEqual(admin.privileges, Privileges())
+        }
+
+        // As a guest this time: nothing of the admin's session may show through.
+        if case .failure(let error) = connect(admin, login: "guest", password: "") { XCTFail("\(error)") }
+        XCTAssertTrue(eventually(admin) { !admin.users.isEmpty && !admin.news.isEmpty })
+        on(admin) {
+            XCTAssertTrue(admin.conversations.isEmpty)
+            XCTAssertFalse(admin.privileges.has(.kickUsers))
+        }
     }
 
     func testKick() throws {

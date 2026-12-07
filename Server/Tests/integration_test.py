@@ -245,6 +245,10 @@ guest.send("ICON", 3, "aW1hZ2U=")
 check(admin.expect(340) == [str(guest.id), "aW1hZ2U="], "ICON with image gives 340")
 guest.send("TOPIC", 1, "guest topic")
 check(guest.expect(516) is not None, "guest without change-topic gets 516 on public TOPIC")
+admin.send("TOPIC", 1, "left", "right")
+t = admin.expect(341)
+check(t is not None and t[5:] == ["left", "right"], "a topic is kept whole, like a chat line")
+guest.expect(341)
 admin.send("TOPIC", 1, "Welcome!")
 t = guest.expect(341)
 check(t is not None and t[0] == "1" and t[5] == "Welcome!" and len(t) == 6, "admin TOPIC broadcasts 341")
@@ -258,6 +262,13 @@ admin.drain(); guest.drain()
 admin.send("PRIVCHAT")
 chat = admin.expect(330)[0]
 check(int(chat) > 1, f"PRIVCHAT creates chat {chat}")
+others = []
+for _ in range(24):
+    admin.send("PRIVCHAT")
+    others.append(admin.expect(330)[0])
+check(all(1 < int(c) <= 2**31 - 1 for c in others + [chat]), "chat ids stay in the range a signed 32-bit client can read")
+for c in others:
+    admin.send("LEAVE", c)
 guest.send("SAY", chat, "sneaky")
 check(guest.expect(516) is not None, "non-member can't SAY into private chat")
 guest.send("JOIN", chat)
@@ -315,6 +326,7 @@ guest.send("FOLDER", "/Uploads/Stuff")
 guest.send("LIST", "/Uploads")
 entries, done = guest.collect(410, 411)
 check(any(e[0] == "/Uploads/Stuff" for e in entries), "guest can create folder inside Uploads")
+check(next((e[1] for e in entries if e[0] == "/Uploads/Stuff"), None) == "2", "a folder made in an uploads folder is one too")
 check(int(done[1]) > 0, "411 reports free space where guest can upload")
 guest.send("LIST", "/")
 _, done = guest.collect(410, 411)
@@ -377,6 +389,19 @@ for ready in (m[1] for m in replies if m[0] == 400):
     s.close()
 time.sleep(0.3)
 
+# A "/" joined to a neighbouring combining or prepending character is one
+# character in a string, but still a separator in a path. FOLDER answers
+# nothing when it works, so every probe must come back with an error.
+guest.send("FOLDER", "/Uploads/a\u0600")
+replies = []
+for command in (("LIST", "/Uploads/a\u0600/.."), ("FOLDER", "/Uploads/a\u0600/.hidden"), ("FOLDER", "/Uploads/a\u0600/.wired"),
+                ("FOLDER", "/Uploads/.\u0301x"), ("FOLDER", "/Uploads/\u200c.hidden"), ("FOLDER", "/Uploads/\ufeffx"),
+                ("MOVE", "/Uploads/Stuff", "/Uploads/Stuff/\u0301x")):
+    (admin if command[0] == "MOVE" else guest).send(*command)
+    reply = (admin if command[0] == "MOVE" else guest).recv(2)
+    replies.append(reply[0] if reply else None)
+check(replies == [520] * 6 + [516], f"path components hidden in a character are still checked (got {replies})")
+
 print("Drop box")
 upload(guest, "/Drop Box/secret.txt", b"for admins only")
 guest.send("LIST", "/Drop Box")
@@ -385,8 +410,45 @@ check(entries == [], "guest sees empty drop box listing")
 admin.send("LIST", "/Drop Box")
 entries, _ = admin.collect(410, 411)
 check([e[0] for e in entries] == ["/Drop Box/secret.txt"], "admin sees drop box contents")
+guest.send("LISTRECURSIVE", "/")
+entries, done = guest.collect(410, 411)
+paths = [e[0] for e in entries]
+check(done is not None and done[0] == "/" and {"/Drop Box", "/Uploads", "/Uploads/Stuff", "/Uploads/small.bin"} <= set(paths)
+      and paths.index("/Uploads") < paths.index("/Uploads/Stuff") and not any(p.startswith("/Drop Box/") for p in paths),
+      "LISTRECURSIVE lists the whole tree, without what is in a drop box")
+guest.send("FOLDER", "/Drop Box/Made")
+guest.send("LISTRECURSIVE", "/Drop Box")
+entries, done = guest.collect(410, 411)
+check(entries == [] and done is not None and done[0] == "/Drop Box" and int(done[1]) > 0,
+      "LISTRECURSIVE of a drop box is empty for who may only put things in")
+admin.send("LISTRECURSIVE", "/Drop Box")
+entries, done = admin.collect(410, 411)
+check([e[:2] for e in entries] == [["/Drop Box/Made", "3"], ["/Drop Box/secret.txt", "0"]] and done is not None and done[0] == "/Drop Box",
+      "LISTRECURSIVE of a drop box for who may look into it; a folder made in it is a drop box too")
+admin.send("DELETE", "/Drop Box/Made")
+time.sleep(0.3)
+guest.send("LISTRECURSIVE", "/nowhere")
+check(guest.expect(520) is not None, "LISTRECURSIVE of a missing folder gives 520")
 guest.send("GET", "/Drop Box/secret.txt", 0)
-check(guest.expect(516) is not None, "guest can't download from drop box")
+existing = guest.recv()
+guest.send("GET", "/Drop Box/nothing.txt", 0)
+check(existing is not None and existing[0] == 520 and guest.recv() == existing,
+      "guest gets the same 520 for a file in a drop box whether it exists or not")
+admin.send("FOLDER", "/Drop Box/inner")
+admin.send("LIST", "/Drop Box")
+admin.collect(410, 411)
+guest.send("LIST", "/Drop Box/inner")
+inner = guest.collect(410, 411)
+guest.send("LIST", "/Drop Box/nothing")
+nothing = guest.collect(410, 411)
+check(all(done is not None and entries == [] and int(done[1]) > 0 for entries, done in (inner, nothing)),
+      "guest gets the same empty listing for a folder in a drop box whether it exists or not")
+sizes = {}
+for conn in (guest, admin):
+    conn.send("LIST", "/")
+    entries, _ = conn.collect(410, 411)
+    sizes[conn] = next((e[2] for e in entries if e[0] == "/Drop Box"), None)
+check(sizes[guest] == "0" and sizes[admin] == "2", "the number of items in a drop box is only shown to those who may look into it")
 
 print("Search / move / comment / type / delete")
 guest.send("SEARCH", "SMALL")
@@ -403,8 +465,24 @@ admin.send("STAT", "/Uploads/Stuff/renamed.bin")
 st = admin.expect(402)
 check(st is not None and st[6] == "a fine file", "MOVE works and carries the comment")
 admin.send("MOVE", "/Uploads/Stuff/renamed.bin", "/Uploads/Stuff/RENAMED.bin")
+admin.send("LIST", "/Uploads/Stuff")
+items, _ = admin.collect(410, 411)
 admin.send("STAT", "/Uploads/Stuff/RENAMED.bin")
-check(admin.expect(402) is not None, "case-only rename works")
+st = admin.expect(402)
+check([i[0] for i in items] == ["/Uploads/Stuff/RENAMED.bin"] and st is not None and st[6] == "a fine file",
+      "case-only rename works and keeps the comment")
+admin.send("MOVE", "/Uploads/big.bin", "/Uploads/Stuff/RENAMED.bin")
+moved = admin.expect(521)
+admin.send("STAT", "/Uploads/big.bin")
+check(moved is not None and admin.expect(402) is not None, "MOVE onto another file gives 521 and moves nothing")
+admin.send("COMMENT", "/Uploads/big.bin", "one\x1emismatch.bin.WiredTransfer" + FS + "two\x1dthree")
+comments = []
+for path in ("/Uploads/big.bin", "/Uploads/mismatch.bin.WiredTransfer"):
+    admin.send("STAT", path)
+    st = admin.expect(402)
+    comments.append(st[6:] if st else None)
+check(comments == [["one mismatch.bin.WiredTransfer two three"], [""]],
+      f"separators in a comment stay inside it and don't reach another file (got {comments})")
 admin.send("FOLDER", "/Public")
 admin.send("TYPE", "/Public", 2)
 admin.send("STAT", "/Public")
@@ -422,6 +500,8 @@ first = admin.expect(400)
 guest.send("GET", "/Uploads/big.bin", 0)
 q = guest.expect(401)
 check(q == ["/Uploads/big.bin", "1"], "second download waits in queue at position 1")
+guest.send("GET", "/Uploads/big.bin", 0)
+check(guest.expect(401) == ["/Uploads/big.bin", "2"], "asking for the same file again is answered too")
 s = transfer_socket(first[2])
 while s.recv(65536):
     pass
@@ -429,6 +509,10 @@ s.close()
 r = guest.expect(400, timeout=10)
 check(r is not None, "queued download gets 400 when the slot frees up")
 s = transfer_socket(r[2]); s.close()
+r = guest.expect(400, timeout=10)
+check(r is not None, "and the repeated request gets its turn")
+if r is not None:
+    s = transfer_socket(r[2]); s.close()
 
 print("Timeouts")
 if LOGIN_TIMEOUT is None:
@@ -515,6 +599,28 @@ g = admin.expect(601)
 check(g is not None and g[0] == "friends" and len(g) == 24, "READGROUP returns group")
 admin.send("DELETEUSER", "nobody")
 check(admin.expect(513) is not None, "DELETEUSER unknown gives 513")
+replies = []
+for name in ("#hash", " spaced", "spaced "):
+    admin.send("CREATEUSER", name, "", "")
+    reply = admin.recv(2)
+    replies.append(reply[0] if reply else None)
+check(replies == [503] * 3, f"account names that wouldn't survive a reload give 503 (got {replies})")
+admin.send("CREATEUSER", "leaver", "", "", 1, 0, 1)
+leaver = Conn("leaver", nick="Leaver")
+leaver.drain(); admin.drain()
+admin.send("DELETEUSER", "leaver")
+left = leaver.expect(602)
+leaver.sock.settimeout(5)
+try:
+    closed = leaver.sock.recv(100) == b""
+except socket.timeout:
+    closed = False
+except (ssl.SSLError, OSError):
+    closed = True
+check(left is not None and set(left) == {"0"} and closed,
+      "whoever is logged in with a deleted account loses its privileges and is disconnected")
+leaver.close()
+admin.drain(); guest.drain()
 
 print("Elevation")
 mod_privileges = [0] * 23
@@ -541,6 +647,162 @@ mod.send("DELETEGROUP", "parked")
 check(mod.expect(516) is not None, "without elevate-privileges, deleting a group whose members would gain privileges gives 516")
 admin.send("EDITUSER", "alice", sha1("pw"), "friends", *([0] * 23))
 mod.close()
+admin.drain()
+
+print("Drop box, other accounts")
+readonly_privileges = [1, 0, 0, 0, 1] + [0] * 18       # get-user-info and download
+admin.send("CREATEUSER", "reader", "", "", *readonly_privileges)
+reader = Conn("reader", nick="Reader")
+reader.drain()
+reader.send("FOLDER", "/Drop Box/inner/x")
+existing = reader.recv()
+reader.send("FOLDER", "/Drop Box/nothing/x")
+check(existing is not None and existing[0] == 516 and reader.recv() == existing,
+      "FOLDER gives an account without upload rights the same 516 whatever exists in a drop box")
+reader.close()
+editor_privileges = [0] * 23
+editor_privileges[8] = editor_privileges[9] = 1         # alter-files and delete-files, but not view-dropboxes
+admin.send("CREATEUSER", "editor", "", "", *editor_privileges)
+editor = Conn("editor", nick="Editor")
+editor.drain()
+replies = []
+for command in (("MOVE", "/Drop Box/secret.txt", "/Uploads/out.txt"), ("MOVE", "/Drop Box/nothing.txt", "/Uploads/out.txt"),
+                ("MOVE", "/Uploads/big.bin", "/Drop Box/in.bin"), ("DELETE", "/Drop Box/secret.txt"),
+                ("DELETE", "/Drop Box/nothing.txt"), ("COMMENT", "/Drop Box/secret.txt", "seen"),
+                ("STAT", "/Drop Box/secret.txt"), ("TYPE", "/Drop Box/inner", 1)):
+    editor.send(*command)
+    reply = editor.recv()
+    replies.append(reply[0] if reply else None)
+check(replies == [520] * 8, f"MOVE, DELETE, COMMENT, STAT and TYPE give 520 for anything inside a drop box (got {replies})")
+editor.send("TYPE", "/Drop Box", 1)
+check(editor.expect(516) is not None, "TYPE on the drop box itself gives 516 without view-dropboxes")
+editor.send("STAT", "/Drop Box")
+st = editor.expect(402)
+check(st is not None and st[1] == "3" and st[2] == "0", "the drop box is still a drop box and shows as holding nothing")
+admin.send("LIST", "/Drop Box")
+entries, _ = admin.collect(410, 411)
+check(sorted(e[0] for e in entries) == ["/Drop Box/inner", "/Drop Box/secret.txt"], "nothing in the drop box was moved or deleted")
+editor.close()
+admin.drain(); guest.drain()
+
+print("Order of replies")
+admin.drain(); guest.drain()
+stale = 0
+for round in range(5):
+    for i in range(40):
+        admin.send("FOLDER", f"/Uploads/Bulk/{i}" if i else "/Uploads/Bulk")
+    admin.sock.sendall(b"DELETE /Uploads/Bulk" + EOT + b"LIST /Uploads" + EOT)
+    entries, _ = admin.collect(410, 411)
+    stale += any(e[0] == "/Uploads/Bulk" for e in entries)
+check(stale == 0, "a LIST sent right behind a DELETE doesn't show what was deleted")
+big = [Conn(nick="Big"), Conn(nick="Bigger")]
+for b in big:
+    b.send("ICON", 0, "A" * 100_000)    # two entries of the user list that each fill a flush of the reply
+admin.drain(1.0); guest.drain(); alice.drain(); big[0].drain(1.0)
+big[0].sock.sendall(b"LIST /" + EOT + b"WHO 1" + EOT + b"PING" + EOT)
+codes = []
+while 202 not in codes:
+    m = big[0].recv()
+    if m is None:
+        break
+    codes.append(m[0])
+check(codes[-2:] == [311, 202], "a command that was waiting isn't answered in the middle of a long reply")
+for b in big:
+    b.close()
+admin.drain(); guest.drain(); alice.drain()
+
+print("Slow readers")
+flood = Conn(nick="Flood")
+flood.send("ICON", 0, "A" * 200_000)        # makes every user list about 200 KB long
+admin.drain(1.0); guest.drain()
+flood.sock.sendall((b"WHO 1" + EOT) * 100 + b"MSG " + str(admin.id).encode() + FS.encode() + b"done" + EOT)
+check(admin.expect(305, timeout=3) is None, "the commands of a client that isn't reading its replies wait")
+served = None
+deadline = time.time() + 30
+flood.sock.settimeout(0.2)
+while served is None and time.time() < deadline:
+    try:
+        flood.sock.recv(1 << 20)
+    except (socket.timeout, ssl.SSLError):
+        served = admin.expect(305, timeout=0.2)
+check(served is not None, "and are handled once it has read them")
+flood.close()
+limit = 262_144
+long = Conn(expect_login=False, send_login=False)
+long.send("NICK", "A" * (limit - len("NICK ")))
+long.send("PING")
+check(long.expect(202) is not None, "a command of exactly 262144 bytes is accepted")
+long.send("NICK", "A" * (limit - len("NICK ") + 1))
+long.sock.settimeout(5)
+try:
+    cut = long.sock.recv(100) == b""
+except socket.timeout:
+    cut = False
+except (ssl.SSLError, OSError):
+    cut = True
+check(cut, "a command one byte longer closes the connection")
+long.close()
+deaf = Conn(nick="Deaf")
+admin.drain(); guest.drain()
+admin.send("PRIVCHAT")
+room = admin.expect(330)[0]
+admin.send("INVITE", deaf.id, room)
+deaf.expect(331)
+deaf.send("JOIN", room)
+admin.expect(302)
+line = "x" * 250_000
+left = None
+for _ in range(240):            # up to 60 MB for Deaf, which reads none of it
+    admin.send("SAY", room, line)
+    while left is None:         # until this line comes back, so the admin never falls behind
+        m = admin.recv(10)
+        if m is None or m[0] == 300:
+            break
+        if m[0] == 303 and m[1] == [room, str(deaf.id)]:
+            left = m
+    if left is not None:
+        break
+deadline = time.time() + 10     # the connection closes a few seconds after the limit is reached
+while left is None and time.time() < deadline:
+    m = admin.recv(1)
+    if m is not None and m[0] == 303 and m[1] == [room, str(deaf.id)]:
+        left = m
+check(left is not None, "a client that lets 32 MiB of others' messages pile up is disconnected")
+admin.send("LEAVE", room)
+deaf.close()
+admin.drain(); guest.drain()
+
+print("Speed limit")
+privileges = [0] * 23
+privileges[4] = 1          # download
+privileges[18] = 20000     # download speed, bytes per second
+admin.send("CREATEUSER", "slow", sha1("pw"), "", *privileges)
+slow = Conn("slow", "pw", nick="Slow")
+slow.drain()
+slow.send("GET", "/Uploads/big.bin", 0)
+ready = slow.expect(400)
+early = later = 0
+if ready is not None:
+    start = time.time()
+    s = transfer_socket(ready[2])
+    s.settimeout(0.2)
+    while time.time() - start < 2.5:
+        try:
+            chunk = s.recv(65536)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        if time.time() - start < 0.5:
+            early += len(chunk)
+        else:
+            later += len(chunk)
+    s.close()
+slow.close()
+check(0 < early <= 25000 and 20000 <= later <= 60000,
+      "a limited download flows by the second (%d bytes at once, %d in the two seconds after)" % (early, later))
+admin.send("DELETEUSER", "slow")
+time.sleep(0.3)
 
 print("Kick / ban")
 admin.drain(); guest.drain(); alice.drain()

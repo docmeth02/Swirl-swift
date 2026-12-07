@@ -13,7 +13,10 @@ RFC 2 ("Wired Protocol 1.1"), so classic Wired 1.x clients can connect to it.
   first run, and TLS 1.0 / AES-SHA suites stay enabled so 2004-era clients work
 - Bonjour advertising as `_wired._tcp` on macOS
 - Accounts use the same `users` / `groups` text format as the original `wired`
-  server, so you can carry existing account files over
+  server, so you can carry existing account files over. One thing is not
+  carried over in effect: the folder that wired 1.3 can confine an account or
+  a group to. Swirl keeps that field in the files but doesn't apply it, so
+  such accounts see all files. The log names them at every start.
 
 ## Build and run
 
@@ -43,7 +46,7 @@ swirl passwd <user> <password> [--root <dir>] set a password ("" for none)
 | `news.json` | News posts. |
 | `banner.png` | Optional. Sent in reply to `BANNER`. |
 | `certificate.pem`, `private-key.pem` | TLS identity. Replace with your own if you like. |
-| `files/` | The shared files. Folder types and comments live in hidden `.wired` folders. |
+| `files/` | The shared files. Folder types and comments live in hidden `.wired` folders, in the original server's format, so a files folder can be carried over with them. |
 
 ### `swirl.json`
 
@@ -98,13 +101,30 @@ somewhere else (launchd needs full paths and doesn't expand `~`).
 - `download-limit` / `upload-limit` cap how many transfers one client may have
   queued or running (523 beyond that); 0 means unlimited. Speeds are bytes/second.
 - Drop box contents are invisible without "view drop boxes": listings come back
-  empty, and search skips them.
+  empty, the box shows as holding 0 items, search skips them, the file totals
+  in 200 Server Information leave them out, and `GET`, `STAT`, `MOVE`,
+  `DELETE`, `COMMENT` and `TYPE` answer 520 for a path inside one, whether it
+  exists or not. Someone who may upload into a drop box can still learn from
+  the replies to `PUT` and `FOLDER` whether a name is taken there.
 - `cipher-name` in 308 Client Information reports the TLS version, because
   NIOSSL doesn't expose the negotiated cipher; `cipher-bits` is 0.
+- Files and folders can be linked into the files folder with symlinks and are
+  then served like any other. Search doesn't look inside linked folders, and
+  the file totals in 200 Server Information don't count what is linked. A
+  folder type set on a linked folder is stored in the folder it points to. A
+  link that leads nowhere shows up as a file that can't be downloaded.
 - Folder downloads (`GET` on a folder) return 520. Wired clients walk folders
   themselves and request each file.
+- `LISTRECURSIVE`, which the original server's clients send for folder
+  transfers, is answered although RFC 2 doesn't have it: the reply is that of
+  `LIST` with everything below the folder, down to 20 levels as on the
+  original.
+- A folder created in an uploads folder or a drop box gets that type too, as
+  on the original server.
 
 ## Tests
+
+`swift test` runs the unit tests, which need no server.
 
 `Tests/integration_test.py` drives a running server over TLS through checks
 covering every command. Run it against a fresh server root with
